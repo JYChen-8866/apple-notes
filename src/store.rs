@@ -91,6 +91,9 @@ pub struct Library {
     /// The directory under the root holding this library's notes, `.conf/` and `assets/`
     /// (`iCloud`, `QQ`, or `<name>` for a new library).
     pub dir: String,
+    /// Absolute folder path when the library lives outside the app root (Quiet.md's folders.json).
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default)]
     pub builtin: bool,
     /// 移出侧边栏: kept on disk, not listed.
@@ -106,6 +109,9 @@ impl Library {
     pub fn conf_dir(&self) -> String { format!("{}/{}", self.dir, CONF) }
     /// Attachments directory: `<library>/assets`.
     pub fn assets_dir(&self) -> String { format!("{}/{}", self.dir, ASSETS) }
+    pub fn disk_root(&self, app_root: &Path) -> PathBuf {
+        self.path.as_ref().filter(|p| !p.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| app_root.join(&self.dir))
+    }
 }
 
 /// Per-note metadata that Markdown cannot hold, kept in `.conf/note-meta.json` keyed by note id
@@ -149,7 +155,7 @@ impl Store {
             store.save_libraries(&store.load_libraries());
         }
         for lib in store.load_libraries() {
-            if store.root.join(&lib.dir).exists() || lib.is_icloud() || lib.builtin {
+            if lib.path.is_some() || store.root.join(&lib.dir).exists() || lib.is_icloud() || lib.builtin {
                 store.ensure_library_dirs(&lib.dir);
             }
         }
@@ -168,10 +174,29 @@ impl Store {
         if dir.is_empty() || dir.starts_with('.') || dir.contains('/') {
             return;
         }
-        let lib = self.root.join(dir);
+        let lib = self.lib_root_by_key(dir);
         let _ = fs::create_dir_all(lib.join("备忘录"));
         let _ = fs::create_dir_all(lib.join(CONF).join("editor"));
         let _ = fs::create_dir_all(lib.join(ASSETS));
+    }
+
+    /// On-disk root for a library key (`iCloud`, `QQ`, or an added library's key).
+    pub fn lib_root_by_key(&self, key: &str) -> PathBuf {
+        self.load_libraries().into_iter()
+            .find(|l| l.dir == key || (l.is_icloud() && key == ICLOUD_DIR))
+            .map(|l| l.disk_root(&self.root))
+            .unwrap_or_else(|| self.root.join(key))
+    }
+
+    /// Virtual path (root-relative: `iCloud/备忘录/x.md`, `QQ/备忘录/x.md`, `工作/备忘录/x.md`,
+    /// `快速备忘录/x.md`) → real file on disk, honouring each library's custom `path`.
+    pub fn disk(&self, rel: &str) -> PathBuf {
+        if let Some((first, rest)) = rel.split_once('/') {
+            if let Some(lib) = self.load_libraries().into_iter().find(|l| l.dir == first || (l.is_icloud() && first == ICLOUD_DIR)) {
+                return lib.disk_root(&self.root).join(rest);
+            }
+        }
+        self.root.join(rel)
     }
 
     /// Path of an app-level config file inside the hidden `<root>/.conf/` directory.
@@ -325,7 +350,7 @@ impl Store {
     /// keep its pictures.
     pub fn repair_paths(&self) {
         for rel_dir in self.folders() {
-            let Ok(rd) = fs::read_dir(self.root.join(&rel_dir)) else { continue };
+            let Ok(rd) = fs::read_dir(self.disk(&rel_dir)) else { continue };
             for e in rd.flatten() {
                 let path = e.path();
                 if !is_note_file(&path) { continue }
@@ -502,13 +527,13 @@ impl Store {
     pub fn pending_downloads(&self) -> usize {
         let mut n = 0;
         for rel_dir in self.folders() {
-            let Ok(rd) = fs::read_dir(self.root.join(&rel_dir)) else { continue };
+            let Ok(rd) = fs::read_dir(self.disk(&rel_dir)) else { continue };
             for e in rd.flatten() {
                 let p = e.path();
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
                 if let Some(real) = placeholder_name(name) {
                     n += 1;
-                    request_download(&self.root.join(&rel_dir).join(real));
+                    request_download(&self.disk(&rel_dir).join(real));
                     request_download(&p);
                 }
             }
@@ -523,7 +548,7 @@ impl Store {
         let libs = self.load_libraries();
         let icloud_dir = libs.iter().find(|l| l.is_icloud()).map(|l| l.dir.clone()).unwrap_or_else(|| ICLOUD_DIR.to_string());
         let mut out: Vec<String> = vec![QUICK_DIR.to_string()];
-        let mut subs: Vec<String> = fs::read_dir(self.root.join(&icloud_dir))
+        let mut subs: Vec<String> = fs::read_dir(self.lib_root_by_key(&icloud_dir))
             .map(|rd| {
                 rd.flatten()
                     .filter(|e| e.path().is_dir())
@@ -549,7 +574,7 @@ impl Store {
     /// rules, numbered ` (2)` … when taken). Returns the directory path relative to the root.
     pub fn create_folder(&self, name: &str) -> io::Result<String> {
         let base = data::file_name(name);
-        let parent = self.root.join(ICLOUD_DIR);
+        let parent = self.lib_root_by_key(ICLOUD_DIR);
         let mut dir = base.clone();
         let mut n = 2;
         while parent.join(&dir).exists() || BUILTIN_DIRS.contains(&format!("{ICLOUD_DIR}/{dir}").as_str()) {
@@ -629,7 +654,7 @@ impl Store {
     /// directory under the app root with its own folders, `.conf/` and `assets/`.
     pub fn load_libraries(&self) -> Vec<Library> {
         let path = self.app_file(LIBRARIES_FILE);
-        let mut def = |id: &str, name: &str, dir: &str, builtin: bool| Library { id: id.into(), name: name.into(), dir: dir.into(), builtin, hidden: false };
+        let mut def = |id: &str, name: &str, dir: &str, builtin: bool| Library { id: id.into(), name: name.into(), dir: dir.into(), path: None, builtin, hidden: false };
         if let Ok(text) = fs::read_to_string(&path) {
             #[derive(serde::Deserialize)]
             struct File { libraries: Vec<Library> }
@@ -692,7 +717,7 @@ impl Store {
 
     /// leaf-editor's data root for a library: `<library>/.conf/editor`.
     pub fn editor_root_in(&self, lib_dir: &str) -> PathBuf {
-        self.root.join(lib_dir).join(CONF).join("editor")
+        self.lib_root_by_key(lib_dir).join(CONF).join("editor")
     }
 
     /// The library directory a note belongs to (its folder path's first component when that is a
@@ -712,7 +737,7 @@ impl Store {
 
     pub fn has_any_note(&self) -> bool {
         self.folders().iter().any(|d| {
-            fs::read_dir(self.root.join(d))
+            fs::read_dir(self.disk(d))
                 .map(|rd| rd.flatten().any(|e| is_note_file(&e.path())))
                 .unwrap_or(false)
         })
@@ -741,7 +766,7 @@ impl Store {
             let yaml = data::compose_yaml(&s.date, &s.time, &s.tags);
             let body = data::seed_body(&s, &img_abs);
             let stem = self.unique_stem(dir, &s.title);
-            let path = self.root.join(dir).join(format!("{stem}.md"));
+            let path = self.disk(dir).join(format!("{stem}.md"));
             let _ = fs::create_dir_all(path.parent().unwrap());
             let _ = atomic_write(&path, &compose_file(&yaml, &body));
         }
@@ -751,12 +776,12 @@ impl Store {
     pub fn scan(&self) -> Vec<Note> {
         let mut notes = Vec::new();
         for rel_dir in self.folders() {
-            let Ok(rd) = fs::read_dir(self.root.join(&rel_dir)) else { continue };
+            let Ok(rd) = fs::read_dir(self.disk(&rel_dir)) else { continue };
             let all: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             for p in &all {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()).and_then(placeholder_name) {
                     // `.Note.md.icloud`: still only in iCloud; ask macOS to download it.
-                    request_download(&self.root.join(&rel_dir).join(name));
+                    request_download(&self.disk(&rel_dir).join(name));
                     request_download(p);
                 }
             }
@@ -797,7 +822,7 @@ impl Store {
     /// `title (2)`, `title (3)` …
     pub fn unique_stem(&self, dir: &str, title: &str) -> String {
         let base = data::file_name(title);
-        let dir = self.root.join(dir);
+        let dir = self.disk(dir);
         let mut stem = base.clone();
         let mut n = 2;
         while dir.join(format!("{stem}.md")).exists() {
@@ -811,10 +836,10 @@ impl Store {
     /// the file is renamed and the old name removed — the new relative path is returned.
     pub fn save(&self, note: &Note) -> io::Result<String> {
         let rel_dir = note.dir.clone();
-        let dir = self.root.join(&rel_dir);
+        let dir = self.disk(&rel_dir);
         fs::create_dir_all(&dir)?;
         let base = data::file_name(&note.title);
-        let cur: Option<PathBuf> = if note.id.is_empty() { None } else { Some(self.root.join(&note.id)) };
+        let cur: Option<PathBuf> = if note.id.is_empty() { None } else { Some(self.disk(&note.id)) };
         let text = compose_file(&note.yaml, &note.body);
         let mut stem = base.clone();
         let mut n = 2;
@@ -843,7 +868,7 @@ impl Store {
         if bad {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a user folder"));
         }
-        let path = self.root.join(dir);
+        let path = if dir == ICLOUD_DIR || dir.is_empty() { self.root.join(dir) } else { self.lib_root_by_key(dir) };
         if path.is_dir() { fs::remove_dir_all(path) } else { Ok(()) }
     }
 
@@ -852,13 +877,13 @@ impl Store {
         if dir.is_empty() || dir == ICLOUD_DIR || dir.contains('/') || dir.starts_with('.') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a removable library"));
         }
-        let path = self.root.join(dir);
+        let path = self.lib_root_by_key(dir);
         if path.is_dir() { fs::remove_dir_all(path) } else { Ok(()) }
     }
 
     /// Delete → move the file into the app-level `trash/` (timestamped, never destroyed).
     pub fn trash(&self, note: &Note) -> io::Result<()> {
-        let src = self.root.join(&note.id);
+        let src = self.disk(&note.id);
         if !src.exists() {
             return Ok(());
         }
@@ -883,7 +908,7 @@ impl Store {
     /// Delete a user folder → move the whole directory into `trash/` as a folder entry
     /// (timestamped, never destroyed). Restoring puts the folder back.
     pub fn trash_folder(&self, dir: &str) -> io::Result<()> {
-        let src = self.root.join(dir);
+        let src = self.disk(dir);
         if !src.is_dir() {
             return Ok(());
         }
@@ -951,7 +976,7 @@ impl Store {
         }
         let (_, title) = parse_trash_name(file);
         if src.is_dir() {
-            let parent = self.root.join(ICLOUD_DIR);
+            let parent = self.lib_root_by_key(ICLOUD_DIR);
             fs::create_dir_all(&parent)?;
             let base = data::file_name(if title.is_empty() { "恢复的文件夹" } else { &title });
             let mut name = base.clone();
@@ -1015,8 +1040,8 @@ impl Store {
         if note.dir == dir {
             return Ok(note.id.clone());
         }
-        let src = self.root.join(&note.id);
-        let dest_dir = self.root.join(dir);
+        let src = self.disk(&note.id);
+        let dest_dir = self.disk(dir);
         fs::create_dir_all(&dest_dir)?;
         let stem = note.id.rsplit('/').next().unwrap_or(&note.id).trim_end_matches(".md").to_string();
         let mut name = stem.clone();
@@ -1051,7 +1076,7 @@ impl Store {
     pub fn fingerprint(&self) -> Fingerprint {
         let mut fp = Fingerprint::new();
         for rel_dir in self.folders() {
-            let Ok(rd) = fs::read_dir(self.root.join(&rel_dir)) else { continue };
+            let Ok(rd) = fs::read_dir(self.disk(&rel_dir)) else { continue };
             for e in rd.flatten() {
                 let path = e.path();
                 if !is_note_file(&path) {

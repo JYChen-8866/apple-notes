@@ -2345,6 +2345,58 @@ impl NotesApp {
         cx.notify();
     }
 
+    /// Quiet.md's 添加文件夹: pick any folder on disk as a 文档库 (it keeps its own 备忘录/,
+    /// .conf/, assets/; `libraries.json` records its absolute path).
+    pub fn add_library_from_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择文档库文件夹".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.add_library_at(path, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Add the folder at `path` as a library (external location). Existing .md files in its
+    /// `备忘录/` (or the folder itself, if it has no 备忘录 yet) are picked up.
+    pub fn add_library_at(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            return;
+        }
+        if self.libraries.iter().any(|l| l.disk_root(&self.store.root) == path) {
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "文档库".into());
+        let base = data::file_name(&name);
+        let mut dir = base.clone();
+        let mut n = 2;
+        while self.libraries.iter().any(|l| l.dir == dir) || self.store.root.join(&dir).exists() {
+            dir = data::numbered(&base, n);
+            n += 1;
+        }
+        // Existing plain folder of notes: adopt it as the library's 备忘录 when it has no 备忘录/.
+        if !path.join("备忘录").exists() && !path.join(".conf").exists() {
+            let _ = std::fs::create_dir_all(path.join("备忘录"));
+        }
+        let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
+        self.libraries.push(Library { id, name, dir: dir.clone(), path: Some(path.to_string_lossy().to_string()), builtin: false, hidden: false });
+        self.store.ensure_library_dirs(&dir);
+        self.store.save_libraries(&self.libraries);
+        self.notes = self.store.scan();
+        self.fp = self.store.fingerprint();
+        self.extra_folders = Self::load_extras(&self.store);
+        self.set_lib_folder(format!("{dir}/备忘录"), window, cx);
+    }
+
     /// 好 / Enter in 「新建文档库」: a directory `<root>/<name>/备忘录` (unique name, Quiet.md's
     /// file-name rules), added after the last library and picked at once.
     pub fn confirm_new_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2364,7 +2416,7 @@ impl NotesApp {
         }
         self.store.ensure_library_dirs(&dir);
         let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
-        self.libraries.push(Library { id, name, dir: dir.clone(), builtin: false, hidden: false });
+        self.libraries.push(Library { id, name, dir: dir.clone(), path: None, builtin: false, hidden: false });
         self.store.save_libraries(&self.libraries);
         self.new_lib = None;
         self.lib_folder = None;

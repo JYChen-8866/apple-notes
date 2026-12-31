@@ -2948,6 +2948,14 @@ fn set_page_library(this: &NotesApp, window: &mut Window, cx: &mut Context<Notes
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.reveal_library_in_finder(cx))),
         );
     }
+    let mut lib_rows: Vec<AnyElement> = self_libraries_rows(this);
+    lib_rows.push(set_row(
+        "添加文件夹为文档库…",
+        Some("选择任意文件夹（iCloud 云盘、文稿、桌面、移动硬盘…）作为一个文档库；该文件夹里的 备忘录/ 会被读取，自带 .conf/ 与 assets/。".to_string()),
+        set_button("set-library-add-folder", "选择文件夹…", true, true)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_library_from_folder(window, cx))),
+    ));
+    let libs_group = set_group("set-group-libraries", Some("文档库位置"), lib_rows);
     let share_row = set_row(
         "共享文档库",
         Some("通过系统分享面板共享整个文档库文件夹（在 iCloud 云盘时可生成共享链接，对方加入后一起编辑其中的 .md 文件）；共享备忘录可在工具栏的分享按钮或笔记右键菜单里操作。".to_string()),
@@ -2960,6 +2968,7 @@ fn set_page_library(this: &NotesApp, window: &mut Window, cx: &mut Context<Notes
         .flex_col()
         .gap(px(32.))
         .child(set_group("set-group-library", Some("存储位置"), rows))
+        .child(libs_group)
         .child(set_group("set-group-share", Some("共享"), vec![share_row]))
         .into_any_element()
 }
@@ -4813,6 +4822,19 @@ fn attach_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp
         .into_any_element()
 }
 
+
+/// Rows for 设置 › 文档库: each library's folder on disk (relative to the app root or a custom
+/// path chosen with 添加文件夹, Quiet.md's folders.json model).
+fn self_libraries_rows(this: &NotesApp) -> Vec<AnyElement> {
+    this.libraries
+        .iter()
+        .map(|l| {
+            let root = l.disk_root(&this.store.root);
+            let where_ = if l.path.is_some() { root.display().to_string() } else { format!("{}（相对应用目录）", l.dir) };
+            set_row(l.name.clone(), Some(where_), div())
+        })
+        .collect()
+}
 
 /// 设置 › 代码运行: the self-hosted runner service used by code blocks' ▶ 运行 / 更多 › 运行代码块.
 fn set_page_runner(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
