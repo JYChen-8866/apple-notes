@@ -911,7 +911,10 @@ impl FolderId {
         let has = |t: &str| n.tags.iter().any(|x| x.eq_ignore_ascii_case(t));
         match self {
             FolderId::Quick => n.dir == "快速备忘录",
-            FolderId::All | FolderId::Memo => n.dir == "iCloud/备忘录",
+            // iCloud全部: every folder of the iCloud library (备忘录 and user folders); 备忘录 is
+            // only the default 备忘录 folder itself (the two used to match the same notes).
+            FolderId::All => n.dir.starts_with("iCloud/"),
+            FolderId::Memo => n.dir == "iCloud/备忘录",
             FolderId::Python => has("#python"),
             FolderId::Rust => has("#rust"),
             FolderId::Linux => has("#Linux"),
@@ -983,6 +986,14 @@ mod smart_filter_tests {
         assert_eq!(keys[0], "tags");
         assert_eq!(keys[1], "时间");
         assert!(keys.contains(&"作者".to_string()) && keys.contains(&"评分".to_string()));
+    }
+
+    #[test]
+    fn icloud_all_vs_memo() {
+        let a = note("iCloud/备忘录", "a", "时间: 2026-12-30 10:00", "");
+        let b = note("iCloud/工作", "b", "时间: 2026-12-30 10:00", "");
+        assert!(FolderId::All.matches(&a) && FolderId::All.matches(&b));
+        assert!(FolderId::Memo.matches(&a) && !FolderId::Memo.matches(&b));
     }
 
     #[test]
