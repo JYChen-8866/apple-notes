@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build & package (macOS arm64)
@@ -29,6 +29,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set up MSVC developer environment (rc.exe)
+        uses: ilammy/msvc-dev-cmd@v1
       - name: Build (Windows x64)
         shell: pwsh
         run: |
