@@ -11,6 +11,7 @@ mod app;
 mod ai;
 mod data;
 mod icons;
+mod runner;
 mod share;
 mod store;
 mod theme;

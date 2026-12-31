@@ -10,6 +10,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use crate::ai::{AiConfig, AiSession, AiStatus, ChatMsg, PendingApproval, StreamEvent, ToolCall, ToolStatus, UiItem};
+use crate::runner::{RunEvent, RunPanel, RunStatus, RunnerConfig};
 use crate::data::{self, FolderId, Note};
 use crate::store::{Fingerprint, Library, Store, TrashEntry};
 use crate::ui;
@@ -496,6 +497,14 @@ pub struct NotesApp {
     pub ai_base_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
     pub ai_key_input: Entity<InputState>,
+    /// 代码运行 (remote runner): config (`.conf/runner.json`), the output panel and its task.
+    pub runner_cfg: RunnerConfig,
+    pub run_panel: Option<RunPanel>,
+    pub runner_url_input: Entity<InputState>,
+    pub runner_token_input: Entity<InputState>,
+    run_rx: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<RunEvent>>>>,
+    run_cancel: Arc<AtomicBool>,
+    run_task: Option<Task<()>>,
     /// The list column's scrollbar: auto-hide fade + thumb grab while dragged.
     pub list_bar: std::rc::Rc<ui::ListBar>,
     /// Where each month group's header really sits in the scrolled list content (measured while
@@ -609,6 +618,26 @@ impl NotesApp {
         })
         .detach();
 
+        let runner_cfg = RunnerConfig::load(&store.root);
+        let runner_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8790").clean_on_escape().default_value(runner_cfg.url.clone()));
+        cx.subscribe_in(&runner_url_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                let v = input.read(cx).value().trim().to_string();
+                if v != this.runner_cfg.url { this.runner_cfg.url = v; this.runner_cfg.save(&this.store.root); }
+            }
+            cx.notify();
+        })
+        .detach();
+        let runner_token_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bearer token").clean_on_escape().default_value(runner_cfg.token.clone()));
+        cx.subscribe_in(&runner_token_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                let v = input.read(cx).value().trim().to_string();
+                if v != this.runner_cfg.token { this.runner_cfg.token = v; this.runner_cfg.save(&this.store.root); }
+            }
+            cx.notify();
+        })
+        .detach();
+
         let qnote_img = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../assets/qnote.png").to_vec(),
@@ -687,6 +716,13 @@ impl NotesApp {
             ai_base_input,
             ai_model_input,
             ai_key_input,
+            runner_cfg,
+            run_panel: None,
+            runner_url_input,
+            runner_token_input,
+            run_rx: None,
+            run_cancel: Arc::new(AtomicBool::new(false)),
+            run_task: None,
             list_bar: std::rc::Rc::new(ui::ListBar::default()),
             list_tops: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             qnote_img,
@@ -2419,6 +2455,176 @@ impl NotesApp {
         );
         self.editor = Some(editor);
         self._editor_sub = Some(sub);
+    }
+
+    /* ─────────────────────────── 代码运行 (remote runner) ─────────────────────────── */
+
+    /// 更多 › 运行代码块: run the code block containing the caret (or a selected code block)
+    /// on the configured runner service; output streams into the panel below the editor.
+    pub fn run_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.flush_save(cx);
+        let cfg = self.runner_cfg.clone().effective();
+        if !cfg.enabled {
+            self.run_panel = Some(RunPanel::error(0, String::new(), "代码运行未启用（设置 › AI 助手 › 代码运行）"));
+            cx.notify();
+            return;
+        }
+        let Some(ed) = self.editor.clone() else { return };
+        let found = {
+            let s = ed.read(cx);
+            let core = &s.core;
+            let mut id = core.sel.head.block;
+            if core.block_sel.is_some() {
+                if let Some(cid) = core.selected_blocks().into_iter().find(|id| matches!(core.kind_of(*id), Some(leaf_editor::BlockKind::Code { .. }))) {
+                    id = cid;
+                }
+            }
+            match core.kind_of(id) {
+                Some(leaf_editor::BlockKind::Code { lang, .. }) => {
+                    let code = core.text_of(id).map(|t| t.plain_text()).unwrap_or_default();
+                    Some((id.0, lang.clone(), code))
+                }
+                _ => None,
+            }
+        };
+        let Some((block_id, lang, code)) = found else {
+            self.run_panel = Some(RunPanel::error(0, String::new(), "把光标放到代码块里再运行（支持 python / bash / node）"));
+            cx.notify();
+            return;
+        };
+        if lang.trim().is_empty() {
+            self.run_panel = Some(RunPanel::error(block_id, lang, "代码块没有标注语言（如 ```python）"));
+            cx.notify();
+            return;
+        }
+        self.start_run(block_id, lang, code, cfg, cx);
+        let _ = window;
+    }
+
+    fn start_run(&mut self, block_id: u64, lang: String, code: String, cfg: RunnerConfig, cx: &mut Context<Self>) {
+        self.run_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.run_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<RunEvent>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        self.run_rx = Some(rx.clone());
+        self.run_panel = Some(RunPanel { block_id, lang: lang.clone(), status: RunStatus::Running, stdout: String::new(), stderr: String::new(), message: "运行中…".into() });
+        std::thread::spawn(move || {
+            crate::runner::run_blocking(&cfg, &lang, &code, &cancel, &tx);
+        });
+        self.run_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+                let (batch, disconnected): (Vec<RunEvent>, bool) = {
+                    let g = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    let mut v = Vec::new();
+                    let mut dis = false;
+                    loop {
+                        match g.try_recv() {
+                            Ok(ev) => {
+                                let terminal = matches!(ev, RunEvent::Exit { .. } | RunEvent::Error(_));
+                                v.push(ev);
+                                if terminal { break; }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => { dis = true; break; }
+                        }
+                    }
+                    (v, dis)
+                };
+                if batch.is_empty() {
+                    if disconnected {
+                        let _ = this.update(cx, |app, cx| app.run_event(RunEvent::Error("Runner 连接中断".into()), cx));
+                        break;
+                    }
+                    continue;
+                }
+                let mut terminal = false;
+                for ev in batch {
+                    let term = matches!(ev, RunEvent::Exit { .. } | RunEvent::Error(_));
+                    let _ = this.update(cx, |app, cx| app.run_event(ev, cx));
+                    if term { terminal = true; }
+                }
+                if terminal { break; }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn run_event(&mut self, ev: RunEvent, cx: &mut Context<Self>) {
+        let Some(p) = self.run_panel.as_mut() else { return };
+        match ev {
+            RunEvent::Stdout(t) => crate::runner::push_capped(&mut p.stdout, &t),
+            RunEvent::Stderr(t) => crate::runner::push_capped(&mut p.stderr, &t),
+            RunEvent::Exit { code, duration_ms, timed_out } => {
+                if p.status == RunStatus::Running {
+                    p.status = if timed_out { RunStatus::TimedOut } else if code == Some(0) { RunStatus::Done } else { RunStatus::Failed };
+                    p.message = if timed_out {
+                        format!("超时（{} ms）", duration_ms)
+                    } else {
+                        format!("退出码 {} · {} ms", code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()), duration_ms)
+                    };
+                }
+            }
+            RunEvent::Error(e) => {
+                if p.status == RunStatus::Running {
+                    p.status = if e.contains("取消") { RunStatus::Cancelled } else { RunStatus::Failed };
+                }
+                p.message = e;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn stop_run(&mut self, cx: &mut Context<Self>) {
+        self.run_cancel.store(true, Ordering::Relaxed);
+        if let Some(p) = self.run_panel.as_mut() {
+            if p.status == RunStatus::Running {
+                p.status = RunStatus::Cancelled;
+                p.message = "已停止".into();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_run(&mut self, cx: &mut Context<Self>) {
+        self.run_cancel.store(true, Ordering::Relaxed);
+        self.run_panel = None;
+        cx.notify();
+    }
+
+    /// 插入结果: append the run's output after the block it ran from as a ```text block.
+    pub fn insert_run_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.run_panel.clone() else { return };
+        if p.block_id == 0 || !p.has_output() {
+            return;
+        }
+        let mut out = String::new();
+        if !p.stdout.trim().is_empty() {
+            out.push_str(p.stdout.trim_end());
+        }
+        if !p.stderr.trim().is_empty() {
+            if !out.is_empty() { out.push('\n'); }
+            out.push_str(p.stderr.trim_end());
+        }
+        let out = out.replace("```", "``\\`");
+        let md = format!("```text\n{out}\n```");
+        let snap = leaf_editor::SelectionSnapshot {
+            blocks: Vec::new(),
+            mode: leaf_editor::SelectionMode::CaretBlock,
+            range_text: None,
+            note_title: String::new(),
+            block_ids: vec![p.block_id],
+            text_range: None,
+        };
+        if let Some(ed) = self.editor.clone() {
+            let _ = ed.update(cx, |e, cx| e.insert_markdown_after_target(&snap, &md, window, cx));
+        }
+        cx.notify();
     }
 
     /* ─────────────────────────── 分享 (share) ─────────────────────────── */

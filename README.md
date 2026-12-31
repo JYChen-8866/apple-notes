@@ -170,6 +170,15 @@ Two ways to share, both through the system share sheet, nothing stored on a serv
 - Implementation: `src/share.rs` (`share`, `reveal`; macOS `objc` + `core-graphics` + `leaf_editor::platform::handle_of(window)`, iOS `objc2` + UIKit `UIActivityViewController`; other platforms return an error). `NotesApp::share_note_id` / `share_current_note` / `share_library_folder` / `reveal_library_in_finder` flush the pending autosave before sharing the file; note sharing is also wired to the note context menu 共享备忘录.
 - This is file sharing, not Apple Notes-style realtime collaborative editing: live multi-user editing of one note would need CloudKit sharing (CKShare) or a backend.
 
+## 代码运行 (remote runner)
+
+Executing a note's fenced code block on a remote, sandboxed runner:
+
+- **Service**: `runner/` — a small Rust (axum) service, `apple-notes-runner`. `POST /v1/run {language, code, stdin?, timeout_ms?}` streams Server-Sent Events (`stdout` / `stderr` / `exit` / `error`). Bearer-token auth (`RUNNER_TOKEN`), concurrency limit, per-job timeout (0.5–30 s), 100 KB code cap, 256 KB output cap, 100 KB/256 KB limits. `RUNNER_SANDBOX=docker` runs each job in a fresh locked-down container (`--network none --read-only --tmpfs /tmp --user 65534 --memory 256m --cpus 0.5 --pids-limit 64`, code mounted read-only); `local` is for development only; timeout/disconnect kills the whole process group/container. See `runner/README.md` for deployment (Docker/gVisor, systemd, Caddy HTTPS).
+- **App**: 设置 › AI 助手 has Runner URL / Runner Token (stored in `.conf/runner.json`; env `APPLE_NOTES_RUNNER_URL` / `APPLE_NOTES_RUNNER_TOKEN` override). Put the cursor in a fenced code block (`python` / `bash` / `node`) → 更多 › 运行代码块. Output streams into a floating panel at the document's bottom-left: stdout/stderr, exit code, duration, timeout; 停止 cancels, 插入结果 appends the output as a ```text block right after the code block (undoable via ⌘Z), × closes.
+- **Client** (`src/runner.rs`): ureq POST + SSE parsing on a worker thread, polled by a GPUI task, same pattern as the AI provider; `RunPanel` state on `NotesApp` (`run_code_block` / `stop_run` / `insert_run_result` / `close_run`).
+- **Safety**: only the code block text is sent; the runner is not exposed to the host filesystem, note library or credentials by default; AI-generated code is never run automatically (only the explicit 运行代码块 menu action).
+
 ## Storage (Quiet.md's library model)
 
 The sidebar mirrors a real folder — the same model as Quiet.md:

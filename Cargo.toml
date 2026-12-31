@@ -18,6 +18,7 @@ members = [
     "crates/leaf-editor",
     "crates/leaf-board",
     "crates/leaf-sheet",
+    "runner",
 ]
 exclude = ["vendor/gpui_platform_apple", "vendor/pele-rs"]
 

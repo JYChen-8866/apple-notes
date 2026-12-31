@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::ai::{AiStatus, ToolStatus, UiItem};
+use crate::runner::{RunPanel, RunStatus};
 use crate::app::{AttachCmd, DlgMenu, FormatCmd, FilterRow, MenuKind, NewFolderDlg, NotesApp, PillState, PopoverKind, PopoverState, SettingsPage, ToolbarCmd, op_label, op_options, op_pill_w, CtxSub, GroupMode, SidebarTarget, SortMode, NoteSub, SearchDlg};
 use crate::data::{FolderId, MONTHS, Note};
 use crate::store::Store;
@@ -135,6 +136,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         let items: Vec<(&'static str, bool, MenuAction)> = match menu.kind {
             MenuKind::EditorMore => vec![
                 ("复制全文", false, MenuAction::Copy),
+                ("运行代码块", false, MenuAction::RunCode),
                 ("删除备忘录", true, MenuAction::Delete),
             ],
             MenuKind::ListMore => vec![
@@ -162,13 +164,19 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
             .flex()
             .flex_col();
         for (i, (label, danger, action)) in items.into_iter().enumerate() {
-            if i == 1 {
+            let div_before = match menu.kind {
+                MenuKind::EditorMore => i == 2,
+                MenuKind::ListMore => i == 1,
+                _ => false,
+            };
+            if div_before {
                 popup = popup.child(div().h(px(1.)).mx(px(8.)).my(px(5.)).bg(ca(0x000000, 0.1)));
             }
             let ink = if danger { c(0xFF3B30) } else { c(0x1D1D1D) };
             let hover_bg = if danger { c(0xFF3B30) } else { c(0x0A7AFF) };
             let id = match (menu.kind, i) {
                 (MenuKind::EditorMore, 0) => "menu-copy",
+                (MenuKind::EditorMore, 1) => "menu-run-code",
                 (MenuKind::EditorMore, _) => "menu-delete",
                 (MenuKind::ListMore, 0) => "menu-new",
                 (MenuKind::ListMore, _) => "menu-delete",
@@ -189,6 +197,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                             this.menu = None;
                             cx.notify();
                         }
+                        MenuAction::RunCode => this.run_code_block(window, cx),
                         MenuAction::Delete => this.delete_note(window, cx),
                         MenuAction::New => {
                             this.menu = None;
@@ -1715,6 +1724,7 @@ fn menu_backdrop(cx: &mut Context<NotesApp>) -> Stateful<Div> {
 #[derive(Clone, Copy)]
 enum MenuAction {
     Copy,
+    RunCode,
     Delete,
     New,
 }
@@ -3927,7 +3937,114 @@ fn editor_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>
         );
     }
 
+    if let Some(run) = &this.run_panel {
+        doc = doc.child(run_panel(run, cx));
+    }
+
     e.child(doc)
+}
+
+/// 代码运行 output panel: floats at the bottom-left of the document area.
+fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
+    let (dot, status) = match run.status {
+        RunStatus::Running => (0xFAAB1F, "运行中…"),
+        RunStatus::Done => (0x34C759, "完成"),
+        RunStatus::Failed => (0xFF3B30, "失败"),
+        RunStatus::TimedOut => (0xFF3B30, "超时"),
+        RunStatus::Cancelled => (0x8E8E93, "已停止"),
+    };
+    let mono = Font { family: "Menlo".into(), ..ui_font(400.0) };
+    let mut head = div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(div().flex_none().size(px(6.)).rounded_full().bg(c(dot)))
+        .child(div().flex_none().ui(13.0, 600.0).text_color(c(INK)).child(format!("运行 {}", if run.lang.is_empty() { "代码" } else { run.lang.as_str() })))
+        .child(div().flex_none().ui(12.0, 400.0).text_color(c(0x6E6E73)).child(status))
+        .child(div().flex_1().min_w(px(0.)) .ui(11.5, 400.0).text_color(c(0x8E8E93)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(run.message.clone()));
+    if run.status == RunStatus::Running {
+        head = head.child(
+            div()
+                .id("run-stop")
+                .flex_none()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .bg(c(0xE7E7E7))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xDDDDDD)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.stop_run(cx)))
+                .child(div().ui(12.0, 500.0).text_color(c(INK)).child("停止")),
+        );
+    } else {
+        if run.has_output() {
+            head = head.child(
+                div()
+                    .id("run-insert")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .bg(c(0xFAAB1F))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.insert_run_result(window, cx)))
+                    .child(div().ui(12.0, 600.0).text_color(rgb(0xffffff)).child("插入结果")),
+            );
+        }
+        head = head.child(
+            div()
+                .id("run-close")
+                .flex_none()
+                .size(px(22.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .ui(15.0, 400.0)
+                .text_color(c(0x6E6E73))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xF0F0F2)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.close_run(cx)))
+                .child("×"),
+        );
+    }
+    let mut body = div().id("run-body").flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(10.)).flex_1().min_h(px(0.)).overflow_y_scroll();
+    let mut lines = 0usize;
+    for (text, color) in [(&run.stdout, 0x1D1D1D_u32), (&run.stderr, 0xB3261E)] {
+        for line in text.split('\n') {
+            if lines >= 120 {
+                body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(0x8E8E93)).child("…"));
+                break;
+            }
+            body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(color)).child(line.to_string()));
+            lines += 1;
+        }
+    }
+    div()
+        .id("run-panel")
+        .absolute()
+        .left(px(16.))
+        .bottom(px(16.))
+        .w(px(540.))
+        .max_h(px(300.))
+        .rounded(px(14.))
+        .bg(rgb(0xffffff))
+        .border_1()
+        .border_color(c(0xDADADC))
+        .shadow(vec![BoxShadow { color: ca(0x000000, 0.18), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
+        .occlude()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(div().flex_none().px(px(12.)).py(px(9.)).flex().items_center().child(head))
+        .child(div().flex_none().h(px(1.)).bg(c(0xE6E6E8)))
+        .child(body)
+        .into_any_element()
 }
 
 /// Toolbar icon button with a click handler.
@@ -4976,6 +5093,16 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
                 },
                 cx,
             ),
+        ),
+        set_row(
+            "Runner URL（代码运行）",
+            Some("自建 apple-notes-runner 的地址；在代码块内用 更多 › 运行代码块 执行（python / bash / node），结果流式显示在左下角。环境变量 APPLE_NOTES_RUNNER_URL 可覆盖。".to_string()),
+            ai_set_field("runner-url", &this.runner_url_input, input_focused(&this.runner_url_input, window, cx), 240.),
+        ),
+        set_row(
+            "Runner Token",
+            Some("与 runner 的 RUNNER_TOKEN 一致（Bearer）。环境变量 APPLE_NOTES_RUNNER_TOKEN 可覆盖。".to_string()),
+            ai_set_field("runner-token", &this.runner_token_input, input_focused(&this.runner_token_input, window, cx), 240.),
         ),
     ];
     div()
