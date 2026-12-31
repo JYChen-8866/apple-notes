@@ -292,6 +292,10 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
     }
 
 
+    // 字体选择面板 (设置 › 外观 字体下拉框): searchable list of installed families, Quiet.md style.
+    if let Some(target) = this.font_picker {
+        root = root.child(font_picker_layer(this, target, window, cx));
+    }
     // Windows / Linux: caption buttons (native hit-test areas) at the top-right, as Quiet.md does.
     if let Some(controls) = leaf_editor::ui::window_controls(window) {
         root = root.child(controls);
@@ -2773,10 +2777,10 @@ fn set_page_appearance(this: &NotesApp, window: &mut Window, cx: &mut Context<No
                 this.set_pref(|p| p.emoji_style = ["", "system"][i].to_string(), cx);
             }, cx),
         ),
-        set_row("文档字体", Some("正文使用的字体族；留空为默认（Quiet.md 同款：可选系统已安装字体）。".to_string()), ai_set_field("set-font-doc", &this.font_doc_input, input_focused(&this.font_doc_input, window, cx), 230.)),
-        set_row("界面字体", Some("设置、侧边栏、工具栏等界面文字的字体族；留空为默认。".to_string()), ai_set_field("set-font-ui", &this.font_ui_input, input_focused(&this.font_ui_input, window, cx), 230.)),
-        set_row("代码字体", Some("代码块与等宽文字使用的字体族；留空为默认。".to_string()), ai_set_field("set-font-code", &this.font_code_input, input_focused(&this.font_code_input, window, cx), 230.)),
-        set_row("第二字体", Some("正文缺字时的回退字体族；留空为默认。".to_string()), ai_set_field("set-font-fallback", &this.font_fallback_input, input_focused(&this.font_fallback_input, window, cx), 230.)),
+        font_row_button(cx, "set-font-doc", "文档字体", "正文使用的字体族；留空为默认。", &p.doc_family, crate::app::FontTarget::Doc),
+        font_row_button(cx, "set-font-ui", "界面字体", "设置、侧边栏、工具栏等界面文字的字体族；留空为默认。", &p.ui_family, crate::app::FontTarget::Ui),
+        font_row_button(cx, "set-font-code", "代码字体", "代码块与等宽文字使用的字体族；留空为默认。", &p.code_family, crate::app::FontTarget::Code),
+        font_row_button(cx, "set-font-fallback", "第二字体", "正文缺字时的回退字体族；留空为默认。", &p.fallback_family, crate::app::FontTarget::Fallback),
     ];
     let outline_rows = vec![
         set_row(
@@ -3723,7 +3727,7 @@ fn note_row(n: &Note, mt: f32, thumb: Option<PathBuf>, cx: &mut Context<NotesApp
     let id = n.id.clone();
     let tags = n.tags.join(" ");
     let date = n.date.clone();
-    let title = n.title.clone();
+    let title = n.card_title();
     let folder_label = n.dir.rsplit('/').next().unwrap_or("备忘录").to_string();
     let has_img = thumb.is_some();
     // Hovering a card draws the same amber ring as the inputs: a 2px border (transparent when
@@ -3835,7 +3839,7 @@ fn selected_card(n: &Note, mt: f32, thumb: Option<PathBuf>, w: f32, cx: &mut Con
     let id = n.id.clone();
     let tags = n.tags.join(" ");
     let date = n.date.clone();
-    let title = n.title.clone();
+    let title = n.card_title();
     let folder_label = n.dir.rsplit('/').next().unwrap_or("备忘录").to_string();
     let has_img = thumb.is_some();
     let mut card = div()
@@ -5539,6 +5543,148 @@ fn quick_capture_layer(this: &NotesApp, dlg: &crate::app::QuickCaptureDlg, windo
                                 ),
                         ),
                 ),
+        )
+        .into_any_element()
+}
+
+
+/// A settings row whose control is a font-family dropdown button (current family or 默认).
+fn font_row_button(cx: &mut Context<NotesApp>, id: &'static str, label: &'static str, desc: &'static str, current: &str, target: crate::app::FontTarget) -> AnyElement {
+    let shown = if current.trim().is_empty() { "默认".to_string() } else { current.to_string() };
+    let btn = div()
+        .id(id)
+        .flex_none()
+        .min_w(px(160.))
+        .max_w(px(240.))
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(10.))
+        .bg(rgb(0xffffff))
+        .border_1()
+        .border_color(c(SET_BORDER))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(0xF5F5F6)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_font_picker(target, window, cx)))
+        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().ui(13.0, 500.0).text_color(c(SET_TEXT)).child(shown))
+        .child(div().flex_none().ui(12.0, 400.0).text_color(c(SET_MUTED)).child("⌄"));
+    set_row(label, Some(desc.to_string()), btn)
+}
+
+/// Font picker panel: scrim + centered card with a search field and the installed families
+/// (`leaf_editor::fonts::families`), a 默认 row at the top. Click picks, Esc / scrim closes.
+fn font_picker_layer(this: &NotesApp, target: crate::app::FontTarget, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let (vw, vh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+    let (dw, dh) = (420.0_f32, (vh - 120.0).min(520.0).max(280.0));
+    let left = ((vw - dw) / 2.0).max(0.0);
+    let top = ((vh - dh) / 2.0).max(0.0);
+    let q = this.font_search.read(cx).value().trim().to_lowercase();
+    let all = leaf_editor::fonts::families(cx);
+    let mut list: Vec<String> = all.iter().filter(|f| q.is_empty() || f.to_lowercase().contains(&q)).cloned().collect();
+    if !q.is_empty() { list.truncate(120); }
+    let focused = input_focused(&this.font_search, window, cx);
+    let mut rows = div().id("font-picker-list").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.));
+    // 默认
+    rows = rows.child(
+        div()
+            .id("font-pick-default")
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(0x0A7AFF)).text_color(rgb(0xffffff)))
+            .ui(13.0, 500.0)
+            .text_color(c(SET_TEXT))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick_font(None, window, cx)))
+            .child("默认"),
+    );
+    for (i, name) in list.iter().enumerate() {
+        let n = name.clone();
+        let sample_font = Font { family: name.clone().into(), ..ui_font(400.0) };
+        rows = rows.child(
+            div()
+                .id(("font-pick", i))
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0x0A7AFF)).text_color(rgb(0xffffff)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick_font(Some(n.clone()), window, cx)))
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().ui(13.0, 400.0).text_color(c(SET_TEXT)).child(name.clone()))
+                .child(div().flex_none().font(sample_font).text_size(px(13.0)).text_color(c(0x8E8E93)).child("Aa 123")),
+        );
+    }
+    if list.is_empty() {
+        rows = rows.child(div().px(px(10.)).py(px(10.)).ui(12.5, 400.0).text_color(c(SET_MUTED)).child("没有匹配的字体"));
+    }
+    let title = match target {
+        crate::app::FontTarget::Doc => "文档字体",
+        crate::app::FontTarget::Ui => "界面字体",
+        crate::app::FontTarget::Code => "代码字体",
+        crate::app::FontTarget::Fallback => "第二字体",
+    };
+    div()
+        .id("font-picker-layer")
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .size_full()
+        .child(
+            div()
+                .id("font-picker-scrim")
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .size_full()
+                .bg(ca(0x000000, 0.20))
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_font_picker(window, cx))),
+        )
+        .child(
+            div()
+                .id("font-picker")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(dw))
+                .h(px(dh))
+                .rounded(px(14.))
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(c(0xE2E2E4))
+                .shadow(vec![BoxShadow { color: ca(0x000000, 0.20), offset: point(px(0.), px(14.)), blur_radius: px(44.), spread_radius: px(0.), inset: false }])
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx_stop())
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(div().flex_none().px(px(14.)).py(px(10.)).flex().items_center().gap(px(8.))
+                    .child(div().flex_1().ui(14.0, 600.0).text_color(c(INK)).child(format!("选择{title}")))
+                    .child(div().id("font-picker-close").size(px(24.)).rounded_full().flex().items_center().justify_center().cursor_pointer().hover(|s| s.bg(c(0xF0F0F2))).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_font_picker(window, cx))).child(icon_svg_t(icons::X, 12., 12., c(0x1D1D1D)))))
+                .child(
+                    div()
+                        .flex_none()
+                        .mx(px(12.))
+                        .mb(px(8.))
+                        .h(px(32.))
+                        .rounded(px(10.))
+                        .bg(rgb(0xffffff))
+                        .when(focused, |d| d.border_2().border_color(c(0xF3C670)))
+                        .when(!focused, |d| d.border_1().border_color(c(0xE4E4E6)))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(Input::new(&this.font_search).id("font-search").appearance(false).bordered(false).h(px(24.)).w_full().px(px(0.)).text_size(px(13.0)).text_color(c(INK)))),
+                )
+                .child(rows),
         )
         .into_any_element()
 }

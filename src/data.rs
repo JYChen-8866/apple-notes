@@ -159,6 +159,29 @@ impl Note {
     }
 
     /// The whole file text handed to leaf-editor: front matter + body.
+    /// The title the note list card shows: the body's first H1 (`# …`, outside code fences),
+    /// falling back to the note title (file name / editor title).
+    pub fn card_title(&self) -> String {
+        let mut fence = false;
+        for line in self.body.lines() {
+            let t = line.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                fence = !fence;
+                continue;
+            }
+            if fence {
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("# ") {
+                let h = rest.trim();
+                if !h.is_empty() {
+                    return h.to_string();
+                }
+            }
+        }
+        self.title.clone()
+    }
+
     pub fn markdown(&self) -> String {
         let yaml = self.yaml.trim();
         if yaml.is_empty() {

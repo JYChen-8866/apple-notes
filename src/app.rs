@@ -363,6 +363,15 @@ impl SettingsPage {
     }
 }
 
+/// Which font family a 设置 › 外观 font dropdown is picking for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontTarget {
+    Doc,
+    Ui,
+    Code,
+    Fallback,
+}
+
 /// What 编辑智能文件夹 is editing: an entry in `extra_folders` or a built-in smart folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditSmart {
@@ -507,6 +516,9 @@ pub struct NotesApp {
     ai_rx: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<StreamEvent>>>>,
     ai_cancel: Arc<AtomicBool>,
     ai_task: Option<Task<()>>,
+    /// 设置 › 外观 字体选择面板 (open target) and its search field.
+    pub font_picker: Option<FontTarget>,
+    pub font_search: Entity<InputState>,
     /// 设置 › 外观 › 字体 text fields (document / interface / code / fallback family).
     pub font_doc_input: Entity<InputState>,
     pub font_ui_input: Entity<InputState>,
@@ -598,6 +610,13 @@ impl NotesApp {
         })
         .detach();
 
+        let font_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体").clean_on_escape());
+        cx.subscribe_in(&font_search, window, |_this: &mut NotesApp, _, ev: &InputEvent, _w, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Focus | InputEvent::Blur) {
+                cx.notify();
+            }
+        })
+        .detach();
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键").clean_on_escape());
         cx.subscribe_in(&settings_filter, window, |this: &mut NotesApp, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::Focus | InputEvent::Blur) {
@@ -742,6 +761,8 @@ impl NotesApp {
             settings_page: SettingsPage::Appearance,
             settings_scroll: ScrollHandle::new(),
             settings_filter,
+            font_picker: None,
+            font_search,
             prefs: app_prefs,
             library_msg: None,
             list_open: layout.list_open.max(Self::LIST_MIN_W),
@@ -2785,6 +2806,48 @@ impl NotesApp {
         self._editor_sub = Some(sub);
     }
 
+    /* ─────────────────────────── 字体选择面板 ─────────────────────────── */
+
+    pub fn open_font_picker(&mut self, target: FontTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.font_picker = Some(target);
+        self.font_search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.font_search.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.font_picker = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Pick a family (None = 默认) for the open font dropdown target, like Quiet.md's 字体.
+    pub fn pick_font(&mut self, family: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.font_picker.take() else { return };
+        let family = family.unwrap_or_default();
+        self.set_pref(|p| {
+            let recent = match target {
+                FontTarget::Doc => &mut p.recent_doc_fonts,
+                FontTarget::Code => &mut p.recent_code_fonts,
+                FontTarget::Fallback => &mut p.recent_fallback_fonts,
+                FontTarget::Ui => &mut p.recent_ui_fonts,
+            };
+            if !family.is_empty() {
+                recent.retain(|f| f != &family);
+                recent.insert(0, family.clone());
+                recent.truncate(8);
+            }
+            match target {
+                FontTarget::Doc => p.doc_family = family,
+                FontTarget::Ui => p.ui_family = family,
+                FontTarget::Code => p.code_family = family,
+                FontTarget::Fallback => p.fallback_family = family,
+            }
+        }, cx);
+        let _ = window;
+        cx.notify();
+    }
+
     /* ─────────────────────────── 速记 (quick capture) ─────────────────────────── */
 
     /// ⌥Space: 速记 — a small leaf-editor popup. 保存 (⌘↩) writes the document into 快速备忘录;
@@ -2890,6 +2953,10 @@ impl NotesApp {
     /// Esc: close the topmost overlay — dialogs, menus/popovers, AI panel, run panel.
     /// Returns true when something was closed.
     pub fn escape_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.font_picker.is_some() {
+            self.close_font_picker(window, cx);
+            return true;
+        }
         if self.quick_capture.is_some() {
             self.close_quick_capture(window, cx);
             return true;
