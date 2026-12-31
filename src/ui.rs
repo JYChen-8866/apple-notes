@@ -4922,42 +4922,29 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
                 }))),
         );
 
+    let mut synced_names: Vec<String> = vec![crate::store::QUICK_DIR.to_string()];
+    synced_names.extend(this.libraries.iter().map(|l| {
+        if l.hidden {
+            format!("{}（已隐藏）", l.name)
+        } else {
+            l.name.clone()
+        }
+    }));
     let hint = if missing.is_empty() {
-        format!("远端目录：v1/{}；本地同步文档库：{}（请把同一组 endpoint / bucket / prefix / sync_id / 口令 填到另一台设备）", cfg.sync_id, cfg.library_id)
+        format!(
+            "将同步 {} 个文档库：{}；远端目录：v1/{}/libs/<库名哈希>/（另一台设备填同一组 endpoint / bucket / prefix / sync_id / 口令 即可）",
+            synced_names.len(),
+            if synced_names.is_empty() { "（无文档库）".to_string() } else { synced_names.join("、") },
+            cfg.sync_id
+        )
     } else {
         format!("缺少配置：{}", missing.join("、"))
     };
-    // Local library selector: one button per sidebar library.
-    let mut lib_ctrl = div().flex().flex_none().items_center().gap(px(6.));
-    for (li, lib) in this.libraries.iter().enumerate() {
-        let selected = lib.id == cfg.library_id;
-        let id_for_click = lib.id.clone();
-        lib_ctrl = lib_ctrl.child(
-            set_button("sync-lib-route", &lib.name, true, selected)
-                .id(("sync-lib", li))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    if this.sync.config().library_id != id_for_click {
-                        // A different library gets a fresh remote id + state dir; paste the other
-                        // device's Sync ID afterwards to restore/share.
-                        let new_id = uuid::Uuid::now_v7().to_string();
-                        let id2 = id_for_click.clone();
-                        this.sync.update(|c| {
-                            c.library_id = id2;
-                            c.sync_id = new_id.clone();
-                        });
-                        let shown = new_id.clone();
-                        this.sync_id_input.update(cx, |s, cx| s.set_value(shown, window, cx));
-                        this.sync_now();
-                    }
-                    cx.notify();
-                })),
-        );
-    }
 
     let rows = vec![
         set_row(
             "启用 S3 同步",
-            Some("把所选文档库的 .md 与 assets 端到端加密后同步到 S3 兼容存储（AWS S3 / R2 / 缤纷云 / B2 / MinIO）。与 iCloud 云盘二选一，不要同时开启。".to_string()),
+            Some("把所有可见文档库的 .md 与 assets 端到端加密后同步到 S3 兼容存储（AWS S3 / R2 / 缤纷云 / B2 / MinIO），无需选择库。与 iCloud 云盘二选一，不要同时开启。".to_string()),
             set_switch("sync-enabled", enabled).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                 let on = !this.sync.config().enabled;
                 this.sync.update(|c| c.enabled = on);
@@ -4967,7 +4954,6 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
                 cx.notify();
             })),
         ),
-        set_row("同步哪个文档库", Some("只同步选中的本地文档库（文件夹）；每个库把 remote 的 sync_id 当作独立远端库，建议不同库用不同 sync_id".to_string()), lib_ctrl),
         set_row("Endpoint", Some("例如 https://s3.bitiful.net 或 https://<account>.r2.cloudflarestorage.com".to_string()), ai_set_field("sync-endpoint", &this.sync_endpoint_input, f_ep, 260.)),
         set_row("Region", Some("例如 cn-east-1、auto（R2）、us-east-1".to_string()), ai_set_field("sync-region", &this.sync_region_input, f_rg, 260.)),
         set_row("Bucket", Some("存储桶名称".to_string()), ai_set_field("sync-bucket", &this.sync_bucket_input, f_bk, 260.)),

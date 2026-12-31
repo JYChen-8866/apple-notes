@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use notes_sync::crypto::{open as vault_open, seal as vault_seal, VaultHeader, VaultKey};
 use notes_sync::remote::s3::{S3Config, S3Remote};
 use notes_sync::remote::Remote;
 use notes_sync::vault::{open_or_create_vault, probe, recovery_code_for, unlock_with_recovery};
@@ -57,21 +58,46 @@ fn default_library_id() -> String {
     "icloud".into()
 }
 
-/// Resolve the library folder and the per-sync state directory for a config.
-pub fn resolve_paths(root: &Path, c: &SyncConfig) -> (PathBuf, PathBuf) {
+/// Stable remote/state key of a library: built-ins use their id; custom libraries use a hash
+/// of their display name so two devices with a same-named library map to the same remote folder.
+pub fn library_key(lib: &crate::store::Library) -> String {
+    if lib.builtin || lib.is_icloud() {
+        lib.id.clone()
+    } else {
+        format!("lib-{}", &notes_sync::crypto::sha256_hex(lib.name.as_bytes())[..12])
+    }
+}
+
+/// Everything the sidebar shows that holds notes: the root-level 快速备忘录 folder (not an entry in
+/// `libraries.json`) plus every library in `libraries.json` — hidden-from-sidebar ones included,
+/// since hiding only declutters the sidebar and does not opt out of sync.
+pub fn visible_libraries(root: &Path) -> Vec<crate::store::Library> {
     let store = crate::store::Store { root: root.to_path_buf() };
-    let libs = store.load_libraries();
-    let want = if c.library_id.trim().is_empty() { "icloud" } else { c.library_id.trim() };
-    let lib = libs
-        .iter()
-        .find(|l| l.id == want)
-        .or_else(|| libs.iter().find(|l| l.is_icloud()));
-    let lib_root = lib
-        .map(|l| l.disk_root(root))
-        .unwrap_or_else(|| root.join(crate::store::ICLOUD_DIR));
-    let sync_id = if c.sync_id.trim().is_empty() { "default" } else { c.sync_id.trim() };
-    let state_dir = crate::store::app_conf_dir(root).join("sync").join(sync_id);
-    (lib_root, state_dir)
+    let mut libs: Vec<crate::store::Library> = store.load_libraries().into_iter().collect();
+    if !libs.iter().any(|l| l.id == "quick") {
+        libs.insert(
+            0,
+            crate::store::Library {
+                id: "quick".into(),
+                name: crate::store::QUICK_DIR.into(),
+                dir: crate::store::QUICK_DIR.into(),
+                path: None,
+                builtin: true,
+                hidden: false,
+            },
+        );
+    }
+    libs
+}
+
+/// Paths for one library: (local root, per-library engine sync_id, state dir).
+/// Remote layout: `v1/<base sync_id>/libs/<library_key>/manifest.bin`.
+pub fn library_paths(root: &Path, base_sync_id: &str, lib: &crate::store::Library) -> (PathBuf, String, PathBuf) {
+    let key = library_key(lib);
+    let base = if base_sync_id.trim().is_empty() { "default" } else { base_sync_id.trim() };
+    let engine_sync_id = format!("{base}/libs/{key}");
+    let state_dir = crate::store::app_conf_dir(root).join("sync").join(base).join("libs").join(&key);
+    (lib.disk_root(root), engine_sync_id, state_dir)
 }
 
 const KEYCHAIN_SERVICE: &str = "apple-notes-sync";
@@ -268,6 +294,101 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn base_sync_id(c: &SyncConfig) -> String {
+    if c.sync_id.trim().is_empty() {
+        "default".into()
+    } else {
+        c.sync_id.trim().to_string()
+    }
+}
+
+fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, VaultKey), notes_sync::SyncError> {
+    if !c.passphrase.is_empty() {
+        let (hdr, vk, _etag) = open_or_create_vault(remote, &c.passphrase)?;
+        Ok((hdr, vk))
+    } else if !c.recovery_code.trim().is_empty() {
+        let (hdr, vk, _etag) = unlock_with_recovery(remote, &c.recovery_code)?;
+        Ok((hdr, vk))
+    } else {
+        Err(notes_sync::SyncError::Vault("未填写口令或恢复码".into()))
+    }
+}
+
+fn lib_meta_aad(vault_id: &str, engine_sync_id: &str) -> Vec<u8> {
+    format!("lib-meta-v1:{vault_id}:{engine_sync_id}").into_bytes()
+}
+
+/// Publish this library's display name (encrypted) so other devices can discover remote
+/// libraries whose local key is just a hash of the name. Best-effort: existing meta wins.
+fn write_lib_meta(remote: &dyn Remote, vault_id: &str, vk: &VaultKey, engine_sync_id: &str, name: &str) {
+    let key = format!("v1/{engine_sync_id}/lib.json");
+    let plain = serde_json::json!({"v": 1, "name": name}).to_string();
+    let sealed = vault_seal(vk, &lib_meta_aad(vault_id, engine_sync_id), plain.as_bytes());
+    let _ = remote.put_create(&key, &sealed);
+}
+
+/// Discover libraries that exist only on the remote (`v1/<base>/libs/<key>/lib.json`): create a
+/// matching local library (same display name → same key) and append it to `libs`.
+fn discover_remote_libraries(
+    root: &Path,
+    c: &SyncConfig,
+    libs: &mut Vec<crate::store::Library>,
+) -> Result<usize, notes_sync::SyncError> {
+    let remote = S3Remote::new(c.s3()).map_err(|e| notes_sync::SyncError::Config(e.to_string()))?;
+    let (hdr, vk) = unlock_vault(&remote, c)?;
+    let base = base_sync_id(c);
+    let list_prefix = format!("v1/{base}/libs/");
+    let keys = remote.list(&list_prefix)?;
+    let local_keys: std::collections::BTreeSet<String> = libs.iter().map(library_key).collect();
+    let mut created = 0usize;
+    for (obj_key, _) in keys {
+        let Some(rest) = obj_key.strip_prefix(&list_prefix) else { continue };
+        let Some(libkey) = rest.strip_suffix("/lib.json") else { continue };
+        if libkey.is_empty() || libkey.contains('/') || local_keys.contains(libkey) {
+            continue;
+        }
+        let engine_sync_id = format!("{base}/libs/{libkey}");
+        let meta_key = format!("v1/{engine_sync_id}/lib.json");
+        let Some(obj) = remote.get(&meta_key)? else { continue };
+        let Ok(plain) = vault_open(&vk, &lib_meta_aad(&hdr.vault_id, &engine_sync_id), &obj.body) else { continue };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) else { continue };
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let store = crate::store::Store { root: root.to_path_buf() };
+        let mut entries = store.load_libraries();
+        if entries.iter().any(|l| l.name == name) {
+            continue;
+        }
+        // Unique folder directory for the new local library.
+        let base_dir = crate::data::file_name(&name);
+        let mut dir = base_dir.clone();
+        let mut n = 2;
+        while entries.iter().any(|l| l.dir == dir) || root.join(&dir).exists() {
+            dir = crate::data::numbered(&base_dir, n);
+            n += 1;
+        }
+        let lib_dir = root.join(&dir);
+        let _ = std::fs::create_dir_all(lib_dir.join("备忘录"));
+        let _ = std::fs::create_dir_all(lib_dir.join(crate::store::CONF).join("editor"));
+        let _ = std::fs::create_dir_all(lib_dir.join(crate::store::ASSETS));
+        let lib = crate::store::Library {
+            id: format!("lib-{}", chrono::Utc::now().timestamp_millis()),
+            name: name.clone(),
+            dir: dir.clone(),
+            path: None,
+            builtin: false,
+            hidden: false,
+        };
+        entries.push(lib.clone());
+        store.save_libraries(&entries);
+        libs.push(lib);
+        created += 1;
+    }
+    Ok(created)
+}
+
 fn run_worker(
     cfg: Arc<Mutex<SyncConfig>>,
     root: PathBuf,
@@ -288,10 +409,15 @@ fn run_worker(
             SyncCmd::Stop => break,
             SyncCmd::Renamed { old, new } => {
                 let c = cfg.lock().unwrap().clone();
-                let (_lib_root, state_dir) = resolve_paths(&root, &c);
-                let store = notes_sync::state::StateStore::new(state_dir);
-                if let Err(e) = notes_sync::engine::rename_in_state(&store, &old, &new) {
-                    send(SyncEvent::Log(format!("记录改名失败：{e}")));
+                for lib in visible_libraries(&root) {
+                    let prefix = format!("{}/", lib.dir);
+                    if let (Some(o), Some(n)) = (old.strip_prefix(&prefix), new.strip_prefix(&prefix)) {
+                        let (_lr, _sid, state_dir) = library_paths(&root, &c.sync_id, &lib);
+                        let store = notes_sync::state::StateStore::new(state_dir);
+                        if let Err(e) = notes_sync::engine::rename_in_state(&store, o, n) {
+                            send(SyncEvent::Log(format!("记录改名失败（{}）：{e}", lib.name)));
+                        }
+                    }
                 }
             }
             SyncCmd::ShowRecovery => {
@@ -345,59 +471,102 @@ fn run_worker(
                     ))));
                     continue;
                 }
-                let (library_root, state_dir) = resolve_paths(&root, &c);
-                // Snapshot the open note before the round (base for a rebase if the user keeps
-                // typing while the worker is running).
-                let focus_before = focus
-                    .as_ref()
-                    .and_then(|p| std::fs::read(library_root.join(p)).ok());
+                let mut libs = visible_libraries(&root);
+                match discover_remote_libraries(&root, &c, &mut libs) {
+                    Ok(n) if n > 0 => {
+                        send(SyncEvent::Log(format!("发现远端文档库 {n} 个，已创建到本机")));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        send(SyncEvent::Log(format!("发现远端文档库失败：{e}")));
+                    }
+                }
+                if libs.is_empty() {
+                    send(SyncEvent::Status(SyncStatus::Idle {
+                        last_ok: Some(now_secs()),
+                        detail: "没有可见的文档库".into(),
+                    }));
+                    continue;
+                }
                 busy.store(true, Ordering::SeqCst);
                 send(SyncEvent::Status(SyncStatus::Syncing));
-                match sync_once_worker(&c, &root, &library_root, &state_dir, &overrides, allow_reset) {
-                    Ok((outcome, synced_changed)) => {
-                        if synced_changed {
-                            let (m, cv) = (Mutex::new(false), Condvar::new());
-                            let ack: ReloadAck = Arc::new((m, cv));
-                            send(SyncEvent::Reload {
-                                overrides_used: overrides.clone(),
-                                focus_before,
-                                ack: ack.clone(),
-                            });
-                            // Hold the gate until the UI applied the reload (or 5s timeout).
-                            let (m, cv) = &*ack;
-                            let mut g = m.lock().unwrap();
-                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                            while !*g {
-                                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                                if rem.is_zero() {
-                                    break;
+                let mut total = notes_sync::engine::RoundStats::default();
+                let mut any_changed = false;
+                let mut combined_overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                let mut combined_focus_before: Option<Vec<u8>> = None;
+                let mut errors: Vec<String> = Vec::new();
+                for lib in &libs {
+                    let prefix = format!("{}/", lib.dir);
+                    // Engine paths are library-relative; app note ids are root-relative.
+                    let lib_overrides: BTreeMap<String, Vec<u8>> = overrides
+                        .iter()
+                        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|rel| (rel.to_string(), v.clone())))
+                        .collect();
+                    let focus_rel = focus.as_ref().and_then(|p| p.strip_prefix(&prefix).map(|s| s.to_string()));
+                    let (lib_root, engine_sync_id, state_dir) = library_paths(&root, &c.sync_id, lib);
+                    let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
+                    match sync_once_worker(&c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset, &lib.name) {
+                        Ok((outcome, changed)) => {
+                            if let RoundSummary::Synced(st) = &outcome {
+                                total.uploaded_blobs += st.uploaded_blobs;
+                                total.downloaded_blobs += st.downloaded_blobs;
+                                total.merged_notes += st.merged_notes;
+                                total.conflicts += st.conflicts;
+                                total.skipped.extend(st.skipped.clone());
+                            }
+                            if changed {
+                                any_changed = true;
+                                for (k, v) in &lib_overrides {
+                                    combined_overrides.insert(format!("{prefix}{k}"), v.clone());
                                 }
-                                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
-                                g = ng;
+                                if focus_rel.is_some() {
+                                    combined_focus_before = focus_before;
+                                }
                             }
                         }
-                        busy.store(false, Ordering::SeqCst);
-                        send(SyncEvent::Status(SyncStatus::Idle {
-                            last_ok: Some(now_secs()),
-                            detail: match outcome {
-                                RoundSummary::Unchanged => "无变化".into(),
-                                RoundSummary::Synced(stats) => format!(
-                                    "上传 {} · 下载 {} · 合并 {} · 冲突 {}",
-                                    stats.uploaded_blobs, stats.downloaded_blobs, stats.merged_notes, stats.conflicts
-                                ),
-                            },
-                        }));
+                        Err(e) => {
+                            let msg = match &e {
+                                notes_sync::SyncError::RemoteReset => {
+                                    "云端同步数据已被清空/丢失。如确认要用本机内容重建云端，请点「重新初始化远端」".to_string()
+                                }
+                                other => other.to_string(),
+                            };
+                            errors.push(format!("{}：{msg}", lib.name));
+                        }
                     }
-                    Err(e) => {
-                        busy.store(false, Ordering::SeqCst);
-                        let msg = match &e {
-                            notes_sync::SyncError::RemoteReset => {
-                                "云端同步数据已被清空/丢失。如确认要用本机内容重建云端，请在设置里点「重新初始化远端」".to_string()
-                            }
-                            other => other.to_string(),
-                        };
-                        send(SyncEvent::Status(SyncStatus::Error(msg)));
+                }
+                if any_changed {
+                    let (m, cv) = (Mutex::new(false), Condvar::new());
+                    let ack: ReloadAck = Arc::new((m, cv));
+                    send(SyncEvent::Reload { overrides_used: combined_overrides, focus_before: combined_focus_before, ack: ack.clone() });
+                    let (m, cv) = &*ack;
+                    let mut g = m.lock().unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !*g {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                        g = ng;
                     }
+                }
+                busy.store(false, Ordering::SeqCst);
+                if !errors.is_empty() {
+                    send(SyncEvent::Status(SyncStatus::Error(errors.join("；"))));
+                } else {
+                    let nothing = total.uploaded_blobs + total.downloaded_blobs + total.merged_notes + total.conflicts == 0;
+                    send(SyncEvent::Status(SyncStatus::Idle {
+                        last_ok: Some(now_secs()),
+                        detail: if nothing {
+                            format!("{} 个库，已是最新", libs.len())
+                        } else {
+                            format!(
+                                "{} 个库：上传 {} · 下载 {} · 合并 {} · 冲突 {}",
+                                libs.len(), total.uploaded_blobs, total.downloaded_blobs, total.merged_notes, total.conflicts
+                            )
+                        },
+                    }));
                 }
             }
         }
@@ -411,26 +580,22 @@ enum RoundSummary {
 
 fn sync_once_worker(
     c: &SyncConfig,
-    _root: &Path,
     library_root: &Path,
+    engine_sync_id: &str,
     state_dir: &Path,
     overrides: &BTreeMap<String, Vec<u8>>,
     allow_reset: bool,
+    lib_name: &str,
 ) -> Result<(RoundSummary, bool), notes_sync::SyncError> {
     let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| notes_sync::SyncError::Config(e.to_string()))?);
-    let (hdr, vk, _etag) = if !c.passphrase.is_empty() {
-        open_or_create_vault(remote.as_ref(), &c.passphrase)?
-    } else if !c.recovery_code.trim().is_empty() {
-        unlock_with_recovery(remote.as_ref(), &c.recovery_code)?
-    } else {
-        return Err(notes_sync::SyncError::Vault("未填写口令或恢复码".into()));
-    };
-    let _hdr = hdr;
+    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
+    // Publish the library display name so other devices can auto-create the matching library.
+    write_lib_meta(remote.as_ref(), &hdr.vault_id, &vk, engine_sync_id, lib_name);
     let mut engine = Engine::open(
         library_root.to_path_buf(),
         state_dir.to_path_buf(),
-        _hdr.vault_id.clone(),
-        c.sync_id.clone(),
+        hdr.vault_id.clone(),
+        engine_sync_id.to_string(),
         vk,
         remote,
     )?;

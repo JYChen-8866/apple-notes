@@ -723,8 +723,31 @@ impl NotesApp {
         .detach();
 
         // ── S3 同步: worker + config inputs (iCloud 文档库) ──
-        let sync_cfg = crate::sync::SyncConfig::load(&store.root);
+        let mut sync_cfg = crate::sync::SyncConfig::load(&store.root);
+        // The built-in `icloud` library is hidden/empty on most installs; if the config still
+        // points at it (old default), move to the first visible library automatically.
+        let explicit_fix = if sync_cfg.library_id == "icloud" || sync_cfg.library_id.trim().is_empty() {
+            let libs = store.load_libraries();
+            let icloud_visible = libs.iter().any(|l| l.id == "icloud" && !l.hidden);
+            if icloud_visible {
+                None
+            } else {
+                libs.iter().find(|l| !l.hidden).map(|l| l.id.clone())
+            }
+        } else {
+            None
+        };
+        if let Some(id) = &explicit_fix {
+            sync_cfg.library_id = id.clone();
+        }
         let mut sync = crate::sync::SyncController::new(sync_cfg.clone(), store.root.clone());
+        if explicit_fix.is_some() {
+            sync.update(|c| {
+                if let Some(id) = &explicit_fix {
+                    c.library_id = id.clone();
+                }
+            });
+        }
         if sync_cfg.sync_id.is_empty() {
             sync.update(|c| { if c.sync_id.is_empty() { c.sync_id = uuid::Uuid::now_v7().to_string(); } });
         }
@@ -1037,6 +1060,8 @@ impl NotesApp {
         }
         self.pending_save = None;
         self.save_task = None;
+        // The worker may have auto-created a library discovered on the remote.
+        self.libraries = self.store.load_libraries();
         self.reload_from_disk(window, cx);
         info.acknowledge();
         if rebased {
