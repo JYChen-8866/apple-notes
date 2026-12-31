@@ -457,6 +457,8 @@ pub struct NotesApp {
     /// Multi-selection in the note list (Shift+click range / ⌘/Ctrl+click toggle / Shift+↑↓);
     /// `selected` stays the anchor / opened note.
     pub multi_selected: Vec<String>,
+    /// The moving end of a Shift range (⌘/Ctrl toggle or Shift+click/arrow); `selected` is the anchor.
+    pub multi_focus: Option<String>,
     pub sidebar: bool,
     /// 窄窗口下搜索收成圆钮后，点开它临时展开输入框。
     pub search_open: bool,
@@ -696,7 +698,8 @@ impl NotesApp {
             tag: TagFilter::default(),
             query: String::new(),
             selected: selected.clone(),
-            multi_selected: selected.into_iter().collect(),
+            multi_selected: selected.clone().into_iter().collect(),
+            multi_focus: selected,
             sidebar: true,
             search_open: false,
             menu: None,
@@ -1841,6 +1844,7 @@ impl NotesApp {
                 if !self.multi_selected.contains(&anchor) {
                     self.multi_selected.push(anchor);
                 }
+                self.multi_focus = Some(id.to_string());
                 self.menu = None;
                 window.focus(&self.focus, cx);
                 cx.notify();
@@ -1861,6 +1865,7 @@ impl NotesApp {
                 }
                 self.multi_selected.push(id.to_string());
             }
+            self.multi_focus = Some(id.to_string());
             self.menu = None;
             window.focus(&self.focus, cx);
             cx.notify();
@@ -1869,6 +1874,7 @@ impl NotesApp {
         let same = self.selected.as_deref() == Some(id);
         self.selected = Some(id.to_string());
         self.multi_selected = vec![id.to_string()];
+        self.multi_focus = Some(id.to_string());
         self.menu = None;
         if !same {
             self.list_scroll.set_offset(point(px(0.), px(0.)));
@@ -1879,28 +1885,72 @@ impl NotesApp {
         cx.notify();
     }
 
-    /// ↑/↓ in the note list (root focused): move the selection; Shift extends the range.
+    /// ↑/↓ in the note list (root focused): move the selection; Shift extends the range from the
+    /// anchor (`selected`) using the moving end (`multi_focus`), so repeated Shift+↑/↓ grows/shrinks.
     pub fn move_note_selection(&mut self, delta: i32, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<String> = self.view_notes().into_iter().map(|n| n.id.clone()).collect();
         if ids.is_empty() {
             return;
         }
-        let cur = self.selected.as_deref().and_then(|s| ids.iter().position(|x| x == s)).unwrap_or(0);
-        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
         if extend {
-            let ai = self.selected.as_deref().and_then(|s| ids.iter().position(|x| x == s)).unwrap_or(cur);
-            let (lo, hi) = if ai <= next { (ai, next) } else { (next, ai) };
+            let anchor_id = self.selected.clone().unwrap_or_else(|| ids[0].clone());
+            let ai = ids.iter().position(|x| x == &anchor_id).unwrap_or(0);
+            let focus = self.multi_focus.clone().unwrap_or_else(|| anchor_id.clone());
+            let mut fi = ids.iter().position(|x| x == &focus).unwrap_or(ai);
+            fi = (fi as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
+            let (lo, hi) = if ai <= fi { (ai, fi) } else { (fi, ai) };
             self.multi_selected = ids[lo..=hi].to_vec();
+            self.multi_focus = Some(ids[fi].clone());
             cx.notify();
             return;
         }
+        let cur = self.selected.as_deref().and_then(|s| ids.iter().position(|x| x == s)).unwrap_or(0);
+        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
         let id = ids[next].clone();
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.selected = Some(id);
-        self.multi_selected = vec![self.selected.clone().unwrap()];
+        self.selected = Some(id.clone());
+        self.multi_selected = vec![id.clone()];
+        self.multi_focus = Some(id);
         self.menu = None;
+        self.open_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Batch operation: 删除所选备忘录 — move every selected note (the multi-selection, or the
+    /// anchor alone) to the trash, drop pins, clear the selection and open the next note.
+    pub fn delete_selected_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_save(cx);
+        let mut ids = self.multi_selected.clone();
+        if ids.is_empty() {
+            if let Some(s) = &self.selected {
+                ids.push(s.clone());
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        if self.pending_save.as_ref().is_some_and(|p| ids.contains(p)) {
+            self.pending_save = None;
+            self.save_task = None;
+        }
+        for n in self.notes.iter().filter(|n| ids.contains(&n.id)) {
+            let _ = self.store.trash(n);
+        }
+        self.notes.retain(|n| !ids.contains(&n.id));
+        if self.pinned.iter().any(|p| ids.contains(p)) {
+            self.pinned.retain(|p| !ids.contains(p));
+            self.store.save_pinned(&self.pinned);
+        }
+        self.multi_selected.clear();
+        self.multi_focus = None;
+        self.menu = None;
+        self.note_menu = None;
+        self.fp = self.store.fingerprint();
+        let next = self.view_notes().first().map(|n| n.id.clone());
+        self.selected = next;
+        self.editor_note = None;
         self.open_editor(window, cx);
         cx.notify();
     }

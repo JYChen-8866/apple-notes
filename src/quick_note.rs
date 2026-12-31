@@ -85,8 +85,8 @@ impl QuickNoteWindow {
 }
 
 impl Render for QuickNoteWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
             .size_full()
             .bg(rgb(0xffffff))
             .text_color(rgb(0x1D1D1D))
@@ -107,7 +107,11 @@ impl Render for QuickNoteWindow {
                         .context_menu(true)
                         .lightbox(true),
                 ),
-            )
+            );
+        if let Some(controls) = leaf_editor::ui::window_controls(window) {
+            root = root.child(controls);
+        }
+        root
     }
 }
 

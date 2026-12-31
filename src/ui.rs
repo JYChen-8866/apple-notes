@@ -164,7 +164,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
             ],
             MenuKind::ListMore => vec![
                 ("新建备忘录", false, MenuAction::New),
-                ("删除所选备忘录", true, MenuAction::Delete),
+                ("删除所选备忘录", true, MenuAction::DeleteSelected),
             ],
             MenuKind::TagMode => Vec::new(),
         };
@@ -222,6 +222,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                         }
                         MenuAction::RunCode => this.run_code_block(window, cx),
                         MenuAction::Delete => this.delete_note(window, cx),
+                        MenuAction::DeleteSelected => this.delete_selected_notes(window, cx),
                         MenuAction::New => {
                             this.menu = None;
                             this.new_note(window, cx);
@@ -291,6 +292,10 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
     }
 
 
+    // Windows / Linux: caption buttons (native hit-test areas) at the top-right, as Quiet.md does.
+    if let Some(controls) = leaf_editor::ui::window_controls(window) {
+        root = root.child(controls);
+    }
     root
 }
 
@@ -1750,6 +1755,7 @@ enum MenuAction {
     Copy,
     RunCode,
     Delete,
+    DeleteSelected,
     New,
 }
 
@@ -4258,7 +4264,7 @@ fn toolbar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         .w_full()
         .h(px(if this.sidebar { 53. } else { 54. }))
         .pl(px(if this.sidebar { 7. } else { 16. }))
-        .pr(px(6.))
+        .pr(px(if cfg!(any(target_os = "windows", target_os = "linux")) { 176. } else { 6. }))
         .pb(px(if this.sidebar { 1. } else { 0. }))
         .flex()
         .flex_row()

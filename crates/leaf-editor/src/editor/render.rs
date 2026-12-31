@@ -1194,7 +1194,8 @@ impl R<'_> {
             let run_lang = lang.to_string();
             let run_code = text.clone();
             header_btn("code-run")
-                .child(crate::l10n::tr("▶ 运行", "▶ Run"))
+                .child(icon("runner", 16., Theme::icon()))
+                .child(crate::l10n::tr("运行", "Run"))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |_, _, _, cx| {
