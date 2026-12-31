@@ -654,7 +654,7 @@ impl NotesApp {
             cx.notify();
         })
         .detach();
-        let ai_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("API Key").clean_on_escape().default_value(ai_cfg.api_key.clone()));
+        let ai_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("API Key").clean_on_escape().masked(true).default_value(ai_cfg.api_key.clone()));
         cx.subscribe_in(&ai_key_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::Blur) {
                 let v = input.read(cx).value().trim().to_string();
@@ -697,7 +697,7 @@ impl NotesApp {
             cx.notify();
         })
         .detach();
-        let runner_token_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bearer token").clean_on_escape().default_value(runner_cfg.token.clone()));
+        let runner_token_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bearer token").clean_on_escape().masked(true).default_value(runner_cfg.token.clone()));
         cx.subscribe_in(&runner_token_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::Blur) {
                 let v = input.read(cx).value().trim().to_string();

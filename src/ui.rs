@@ -4835,7 +4835,7 @@ fn set_page_runner(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesA
         set_row(
             "Runner Token",
             Some("与服务器 RUNNER_TOKEN 一致的 Bearer Token；环境变量 APPLE_NOTES_RUNNER_TOKEN 可覆盖。".to_string()),
-            ai_set_field("runner-token", &this.runner_token_input, token_focused, 260.),
+            ai_secret_field("runner-token", &this.runner_token_input, token_focused, 260.),
         ),
         set_row(
             "超时",
@@ -5243,6 +5243,36 @@ fn ai_set_field(id: &'static str, input: &Entity<InputState>, focused: bool, pla
         )
 }
 
+/// The same field as `ai_set_field` for secrets: the value is masked by the input state and the
+/// gpui-component mask toggle (eye) shows / hides it.
+fn ai_secret_field(id: &'static str, input: &Entity<InputState>, focused: bool, placeholder_w: f32) -> Div {
+    div()
+        .flex_none()
+        .w(px(placeholder_w))
+        .h(px(32.))
+        .rounded(px(10.))
+        .bg(rgb(0xffffff))
+        .when(focused, |d| d.border_2().border_color(c(0xF3C670)))
+        .when(!focused, |d| d.border_1().border_color(c(SET_BORDER)))
+        .flex()
+        .items_center()
+        .px(px(8.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(input)
+                    .id(id)
+                    .appearance(false)
+                    .bordered(false)
+                    .mask_toggle()
+                    .h(px(24.))
+                    .w_full()
+                    .px(px(0.))
+                    .text_size(px(12.5))
+                    .text_color(c(SET_TEXT)),
+            ),
+        )
+}
+
 fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
     let provider = match this.ai_cfg.provider_kind() {
         crate::ai::ProviderKind::Anthropic => 0,
@@ -5293,7 +5323,7 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
         set_row(
             "API Key",
             Some("保存在本机应用目录的 ai.json；也可用环境变量 APPLE_NOTES_AI_API_KEY 覆盖（不会写入文件）。".to_string()),
-            ai_set_field("ai-key", &this.ai_key_input, key_focused, 240.),
+            ai_secret_field("ai-key", &this.ai_key_input, key_focused, 240.),
         ),
         set_row(
             "最大步数",
