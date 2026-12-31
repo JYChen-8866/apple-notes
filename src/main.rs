@@ -7,6 +7,9 @@
 //! printf 'screenshot /tmp/notes.png\n' | GPUI_KIT_DRIVER=stdin cargo run --features driver
 //! ```
 
+// Windows release builds are GUI apps: no console window behind the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod ai;
 mod data;
