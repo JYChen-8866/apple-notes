@@ -1,0 +1,65 @@
+[package]
+name = "apple-notes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Apple Notes 原型 — a native Apple Notes-style notes app on gpui-kit, with leaf-editor as the note editor."
+
+[[bin]]
+name = "apple-notes"
+path = "src/main.rs"
+
+[workspace]
+resolver = "3"
+default-members = ["."]
+members = [
+    "crates/leaf-core",
+    "crates/leaf-ui",
+    "crates/leaf-editor",
+    "crates/leaf-board",
+    "crates/leaf-sheet",
+]
+exclude = ["vendor/gpui_platform_apple", "vendor/pele-rs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+gpui-kit = "1"
+serde = { version = "1", features = ["derive"] }
+chrono = "0.4"
+
+[workspace.lints]
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json = "1"
+chrono.workspace = true
+leaf-editor = { path = "crates/leaf-editor" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform_ios = "=0.3.0"
+
+[lints]
+workspace = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+# Official gpui_platform_apple 0.3.0 skips every font face on iOS whose CoreText traits lack
+# a CFNumber entry (Helvetica, Arial) — no family resolves there. The vendored copy keeps the
+# face instead; the fixes are cfg(target_os = "ios"), macOS keeps the stock code path.
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }

@@ -1,0 +1,3 @@
+# gpui-kit 1.0 (gpui 0.3) uses std APIs that need Rust 1.100 or newer.
+[toolchain]
+channel = "1.100.1"
