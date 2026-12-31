@@ -50,12 +50,9 @@ pub fn clipboard_html(_item: Option<&gpui::ClipboardItem>) -> Option<String> {
 /// Windows: `HTML Format` (CF_HTML), the page after its header; Linux: the `text/html`
 /// target (X11 and Wayland). The vendored gpui reads them with the text.
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-pub fn clipboard_html(item: Option<&gpui::ClipboardItem>) -> Option<String> {
-    let html = item?.entries().iter().find_map(|e| match e {
-        gpui::ClipboardEntry::String(s) => s.html.as_deref(),
-        _ => None,
-    })?;
-    Some(crate::fdl_core::clip_html::cf_html_page(html)).filter(|h| !h.trim().is_empty())
+pub fn clipboard_html(_item: Option<&gpui::ClipboardItem>) -> Option<String> {
+    // The bundled gpui's ClipboardString carries only `text` + `metadata` here (no `html`).
+    None
 }
 
 /// The page the copied HTML came from, when the browser says (#626): Windows' CF_HTML header's
@@ -84,12 +81,8 @@ pub fn clipboard_source_url(_item: Option<&gpui::ClipboardItem>) -> Option<Strin
 pub fn clipboard_html(_item: Option<&gpui::ClipboardItem>) -> Option<String> { None }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-pub fn clipboard_source_url(item: Option<&gpui::ClipboardItem>) -> Option<String> {
-    let html = item?.entries().iter().find_map(|e| match e {
-        gpui::ClipboardEntry::String(s) => s.html.as_deref(),
-        _ => None,
-    })?;
-    crate::fdl_core::clip_html::cf_html_source(html).as_deref().and_then(web_page)
+pub fn clipboard_source_url(_item: Option<&gpui::ClipboardItem>) -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "ios")]

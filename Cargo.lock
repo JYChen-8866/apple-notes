@@ -4646,6 +4646,7 @@ dependencies = [
  "vello_cpu",
  "web-time",
  "windows 0.61.3",
+ "windows-registry",
 ]
 
 [[package]]
