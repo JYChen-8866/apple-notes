@@ -2535,7 +2535,7 @@ impl NotesApp {
         let rx = Arc::new(std::sync::Mutex::new(rx));
         self.run_rx = Some(rx.clone());
         self.run_scroll.set_offset(point(px(0.), px(0.)));
-        self.run_panel = Some(RunPanel { block_id, lang: lang.clone(), status: RunStatus::Running, stdout: String::new(), stderr: String::new(), message: "运行中…".into() });
+        self.run_panel = Some(RunPanel { block_id, lang: lang.clone(), status: RunStatus::Running, stdout: String::new(), stderr: String::new(), message: "运行中…".into(), service_error: false });
         std::thread::spawn(move || {
             crate::runner::run_blocking(&cfg, &lang, &code, &cancel, &tx);
         });
@@ -2597,6 +2597,7 @@ impl NotesApp {
                 }
             }
             RunEvent::Error(e) => {
+                p.service_error = !e.contains("取消");
                 if p.status == RunStatus::Running {
                     p.status = if e.contains("取消") { RunStatus::Cancelled } else { RunStatus::Failed };
                 }

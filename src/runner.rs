@@ -95,11 +95,14 @@ pub struct RunPanel {
     pub stderr: String,
     /// Exit summary or error message.
     pub message: String,
+    /// Failure is about the runner/service (connection, auth, busy, client error), not the
+    /// user's code: shown as a notice above the output area instead of in the output below.
+    pub service_error: bool,
 }
 
 impl RunPanel {
     pub fn error(block_id: u64, lang: String, msg: impl Into<String>) -> Self {
-        RunPanel { block_id, lang, status: RunStatus::Failed, stdout: String::new(), stderr: String::new(), message: msg.into() }
+        RunPanel { block_id, lang, status: RunStatus::Failed, stdout: String::new(), stderr: String::new(), message: msg.into(), service_error: true }
     }
     pub fn has_output(&self) -> bool {
         !self.stdout.trim().is_empty() || !self.stderr.trim().is_empty()
@@ -128,6 +131,11 @@ impl RunPanel {
     }
     pub fn failed(&self) -> bool {
         matches!(self.status, RunStatus::Failed | RunStatus::TimedOut)
+    }
+    /// The code itself failed (compile error / non-zero exit / timeout): shown below in the
+    /// output area. Runner/service errors (`service_error`) are shown above instead.
+    pub fn code_failed(&self) -> bool {
+        self.failed() && !self.service_error
     }
 }
 

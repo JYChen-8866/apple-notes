@@ -3950,7 +3950,7 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
     let (dot, status) = match run.status {
         RunStatus::Running => (0xFAAB1F, "运行中…"),
         RunStatus::Done => (0x34C759, "完成"),
-        RunStatus::Failed => (0xFF3B30, "运行失败"),
+        RunStatus::Failed => (0xFF3B30, if run.service_error { "服务错误" } else { "运行失败" }),
         RunStatus::TimedOut => (0xFF3B30, "运行超时"),
         RunStatus::Cancelled => (0x8E8E93, "已停止"),
     };
@@ -3981,7 +3981,7 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
         );
     } else {
         if run.failed() || run.has_output() {
-            let (label, text) = if run.failed() { ("复制失败原因", run.failure_text()) } else { ("复制", run.output_text()) };
+            let (label, text) = if run.service_error { ("复制错误", run.message.clone()) } else if run.failed() { ("复制失败原因", run.failure_text()) } else { ("复制", run.output_text()) };
             head = head.child(
                 div()
                     .id(if run.failed() { "run-copy-error" } else { "run-copy" })
@@ -4051,22 +4051,26 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }));
     let mut lines = 0usize;
-    if run.failed() {
-        // A failed run (e.g. rustc diagnostics) can be long: don't render it in the panel —
-        // just say it failed, with 复制失败原因 in the header for the full text.
+    if run.service_error {
+        // Service / connection / client errors live above (a notice between header and body).
+    } else if run.status == RunStatus::Cancelled {
+        // stopped: no output
+    } else if run.code_failed() && !run.has_output() {
+        // Timed out (or failed) with nothing printed: say so in the output area.
         body = body.child(
             div()
-                .py(px(4.))
+                .py(px(6.))
                 .ui(12.5, 400.0)
-                .text_color(c(0x6E6E73))
-                .child(if run.status == RunStatus::TimedOut { "运行超时，点击「复制失败原因」查看详情" } else { "运行失败，点击「复制失败原因」查看详情" }),
+                .text_color(c(0xB3261E))
+                .child(if run.message.is_empty() { "运行失败".to_string() } else { run.message.clone() }),
         );
-    } else if run.status != RunStatus::Cancelled {
-        for (text, color) in [(&run.stdout, 0x1D1D1D_u32), (&run.stderr, 0xB3261E)] {
+    } else {
+        // Success or code failure (compile / runtime diagnostics): output scrolls below.
+        'output: for (text, color) in [(&run.stdout, 0x1D1D1D_u32), (&run.stderr, 0xB3261E)] {
             for line in text.split('\n') {
-                if lines >= 120 {
+                if lines >= 300 {
                     body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(0x8E8E93)).child("…"));
-                    break;
+                    break 'output;
                 }
                 body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(color)).child(line.to_string()));
                 lines += 1;
@@ -4091,23 +4095,40 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
         .overflow_hidden()
         .child(div().flex_none().px(px(12.)).py(px(9.)).flex().items_center().child(head))
         .child(div().flex_none().h(px(1.)).bg(c(0xE6E6E8)))
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .child(body)
-                .child(
-                    run_scrollbar(this.run_scroll.clone())
-                        .absolute()
-                        .right(px(0.))
-                        .top(px(0.))
-                        .bottom(px(0.))
-                        .w(px(16.)),
-                ),
-        )
+        .when_some(if run.service_error { Some(run.message.clone()) } else { None }, |d, msg| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .bg(ca(0xFF3B30, 0.06))
+                    .border_b_1()
+                    .border_color(ca(0xFF3B30, 0.15))
+                    .ui(12.5, 400.0)
+                    .line_height(px(18.0))
+                    .text_color(c(0xB3261E))
+                    .child(msg),
+            )
+        })
+        .when(!run.service_error, |d| {
+            d.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(
+                        run_scrollbar(this.run_scroll.clone())
+                            .absolute()
+                            .right(px(0.))
+                            .top(px(0.))
+                            .bottom(px(0.))
+                            .w(px(16.)),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
