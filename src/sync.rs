@@ -530,10 +530,22 @@ fn reencrypt_legacy_manifest(
     for k in keys {
         let Some(e) = m.entries.get_mut(&k) else { continue };
         let old_blob = e.blob.clone();
-        e.blob = reencrypt_blob(&old_blob, &e.plain_sha)?;
-        for h in e.history.iter_mut() {
-            let old_h = h.blob.clone();
-            h.blob = reencrypt_blob(&old_h, &h.plain_sha)?;
+        let was_deleted = e.deleted;
+        match reencrypt_blob(&old_blob, &e.plain_sha) {
+            Ok(new_key) => e.blob = new_key,
+            Err(err) => {
+                // A tombstone's blob is never needed for syncing; keep the legacy key rather than
+                // failing the whole space migration if that object is gone.
+                if !was_deleted {
+                    return Err(err);
+                }
+            }
+        }
+        let old_hist = std::mem::take(&mut e.history);
+        for h in old_hist {
+            if let Ok(new_key) = reencrypt_blob(&h.blob, &h.plain_sha) {
+                e.history.push(notes_sync::HistoryRef { blob: new_key, plain_sha: h.plain_sha });
+            }
         }
     }
     let new_body = notes_sync::encrypt_manifest(vk, vault_id, new_sync_id, &m)?;
@@ -665,6 +677,17 @@ fn migrate_legacy(
 
     // 2. Legacy single-library layout (v0.1.6): manifest.bin + blobs/...
     if rels.iter().any(|r| r == "manifest.bin") {
+        // If the matching library was already migrated from the newer libs/<key>/ layout, do not
+        // overwrite its space with the stale single-library manifest.
+        let already_pos = libs.iter().position(|l| {
+            l.id != QUICK_SPACE_ID
+                && !l.space_id.trim().is_empty()
+                && out.spaces.contains_key(&l.space_id)
+                && (l.id == old_library_id || (l.is_icloud() && old_library_id == "icloud"))
+        });
+        if already_pos.is_some() {
+            return Ok(out);
+        }
         let matched_pos = libs
             .iter()
             .position(|l| l.id != QUICK_SPACE_ID && (l.id == old_library_id || (l.is_icloud() && old_library_id == "icloud")));
