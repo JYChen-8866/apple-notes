@@ -68,7 +68,7 @@ pub struct TrashEntry {
 }
 
 /// `20261231-100000-标题[.md]` → (`2026/12/31 10:00`, `标题`).
-fn parse_trash_name(name: &str) -> (String, String) {
+pub fn parse_trash_name(name: &str) -> (String, String) {
     let rest = name.strip_suffix(".md").unwrap_or(name);
     if let Some((a, b)) = rest.split_once('-') {
         if a.len() == 8 && b.len() > 6 && b.as_bytes()[6] == b'-' {
@@ -150,13 +150,27 @@ impl Store {
         store.migrate_app_conf();
         let _ = fs::create_dir_all(store.root.join(CONF));
         let _ = fs::create_dir_all(store.root.join(TRASH_DIR));
-        let _ = fs::create_dir_all(store.root.join(QUICK_DIR));
+        let hidden = store.load_hidden_folders();
+        if !hidden.iter().any(|x| x == QUICK_DIR) {
+            let _ = fs::create_dir_all(store.root.join(QUICK_DIR));
+        }
         if !store.app_file(LIBRARIES_FILE).exists() {
             store.save_libraries(&store.load_libraries());
         }
         for lib in store.load_libraries() {
             if lib.path.is_some() || store.root.join(&lib.dir).exists() || lib.is_icloud() || lib.builtin {
                 store.ensure_library_dirs(&lib.dir);
+            }
+        }
+        // Built-in folders deleted from the sidebar stay deleted across launches: drop the empty
+        // default folder the app used to recreate for them.
+        for dir in ["iCloud/备忘录", QUICK_DIR] {
+            if hidden.iter().any(|x| x == dir) {
+                let p = store.disk(dir);
+                let empty = fs::read_dir(&p).map(|mut rd| rd.next().is_none()).unwrap_or(false);
+                if empty {
+                    let _ = fs::remove_dir(&p);
+                }
             }
         }
         if !store.has_any_note() && !store.app_file(".seeded").exists() {
@@ -983,12 +997,22 @@ impl Store {
         }
         let (_, title) = parse_trash_name(file);
         if src.is_dir() {
-            let parent = self.lib_root_by_key(ICLOUD_DIR);
-            fs::create_dir_all(&parent)?;
             let base = data::file_name(if title.is_empty() { "恢复的文件夹" } else { &title });
+            // 快速备忘录 lives at the root (not under iCloud); other folders go back into iCloud.
+            let parent = if base == QUICK_DIR { self.root.clone() } else { self.lib_root_by_key(ICLOUD_DIR) };
+            fs::create_dir_all(&parent)?;
             let mut name = base.clone();
             let mut n = 2;
             while parent.join(&name).exists() {
+                // An empty built-in folder left behind by the app is taken over by the restored one.
+                if name == base && (base == "备忘录" || base == QUICK_DIR) {
+                    let d = parent.join(&name);
+                    let empty = fs::read_dir(&d).map(|mut rd| rd.next().is_none()).unwrap_or(false);
+                    if empty {
+                        let _ = fs::remove_dir(&d);
+                        break;
+                    }
+                }
                 name = data::numbered(&base, n);
                 n += 1;
             }
@@ -1310,6 +1334,25 @@ mod folder_delete_tests {
         assert!(!root.join("iCloud/工作").exists(), "folder should be moved to trash");
         s.delete_folder(&dir).unwrap();
         assert!(s.trash_entries().iter().any(|t| t.folder && t.title == "工作"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_memo_folder_restores_over_empty_default() {
+        let root = std::env::temp_dir().join(format!("an-del-memo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let s = Store { root: root.clone() };
+        s.save_libraries(&s.load_libraries());
+        s.ensure_library_dirs(ICLOUD_DIR);
+        fs::write(root.join("iCloud/备忘录/a.md"), "x").unwrap();
+        s.trash_folder("iCloud/备忘录").unwrap();
+        assert!(!root.join("iCloud/备忘录").exists());
+        // the app recreates the empty default folder; restoring takes its place
+        s.ensure_library_dirs(ICLOUD_DIR);
+        let entry = s.trash_entries().into_iter().find(|t| t.folder && t.title == "备忘录").unwrap();
+        s.restore_trash(&entry.file).unwrap();
+        assert!(root.join("iCloud/备忘录/a.md").exists());
+        assert!(!root.join("iCloud/备忘录 (2)").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

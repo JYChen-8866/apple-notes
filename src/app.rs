@@ -890,7 +890,41 @@ impl NotesApp {
     }
 
     pub fn is_hidden_builtin(&self, f: FolderId) -> bool {
-        f.smart_id().is_some_and(|id| self.hidden_builtins.iter().any(|x| x == id))
+        if let Some(id) = f.smart_id() {
+            return self.hidden_builtins.iter().any(|x| x == id);
+        }
+        // 备忘录 and 快速备忘录 are real folders: deleting them hides their row like a smart folder.
+        let dir = match f {
+            FolderId::Memo => "iCloud/备忘录",
+            FolderId::Quick => crate::store::QUICK_DIR,
+            _ => return false,
+        };
+        self.hidden_builtins.iter().any(|x| x == dir)
+    }
+
+    /// Where the sidebar goes when the active folder is deleted: iCloud's 备忘录 (or iCloud全部
+    /// when that is gone), else 快速备忘录, else whatever is still shown.
+    fn fallback_folder(&self) -> FolderId {
+        let icloud_shown = self.libraries.iter().any(|l| l.is_icloud() && !l.hidden);
+        if icloud_shown {
+            if !self.is_hidden_builtin(FolderId::Memo) { FolderId::Memo } else { FolderId::All }
+        } else if !self.is_hidden_builtin(FolderId::Quick) {
+            FolderId::Quick
+        } else {
+            FolderId::Memo
+        }
+    }
+
+    /// A deleted (hidden) built-in folder comes back when a note is written into it again —
+    /// a new 速记 in 快速备忘录, a note created while in a smart folder, a restored trashed note.
+    fn unhide_note_dir(&mut self, dir: &str) {
+        if dir != "iCloud/备忘录" && dir != crate::store::QUICK_DIR {
+            return;
+        }
+        if self.hidden_builtins.iter().any(|x| x == dir) {
+            self.hidden_builtins.retain(|x| x != dir);
+            self.store.save_hidden_folders(&self.hidden_builtins);
+        }
     }
 
     pub fn count(&self, f: FolderId) -> usize {
@@ -1002,6 +1036,11 @@ impl NotesApp {
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notes = self.store.scan();
         self.fp = self.store.fingerprint();
+        for dir in ["iCloud/备忘录", crate::store::QUICK_DIR] {
+            if self.notes.iter().any(|n| n.dir == dir) {
+                self.unhide_note_dir(dir);
+            }
+        }
         // user folders may have been created or removed on disk
         let prev = self.selected_extra.and_then(|i| self.extra_folders.get(i).cloned());
         self.extra_folders = Self::load_extras(&self.store);
@@ -1021,6 +1060,8 @@ impl NotesApp {
 
     pub fn set_folder(&mut self, folder: FolderId, window: &mut Window, cx: &mut Context<Self>) {
         self.trash_open = false;
+        // a deleted built-in folder (备忘录 / 快速备忘录) is not selectable: go to the fallback view
+        let folder = if self.is_hidden_builtin(folder) { self.fallback_folder() } else { folder };
         self.folder = folder;
         self.selected_extra = None;
         self.lib_folder = None;
@@ -1762,12 +1803,20 @@ impl NotesApp {
                     }
                 } else if f == FolderId::Memo || f == FolderId::Quick {
                     // Real built-in folders under iCloud: move the folder (and its notes) into the
-                    // trash as one folder entry (trash_folder moves the directory itself).
+                    // trash as one folder entry (trash_folder moves the directory itself), and
+                    // hide the row so the folder really leaves the sidebar.
                     let dir = if f == FolderId::Memo { "iCloud/备忘录" } else { "快速备忘录" };
                     self.delete_folder_notes(dir, cx);
-                    let _ = self.store.delete_folder(dir);
+                    if !self.hidden_builtins.iter().any(|x| x == dir) {
+                        self.hidden_builtins.push(dir.to_string());
+                        self.store.save_hidden_folders(&self.hidden_builtins);
+                    }
                     self.fp = self.store.fingerprint();
-                    if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
+                    let active = self.folder == f && self.selected_extra.is_none() && self.tag.is_empty() && self.query.is_empty() && self.lib_folder.is_none();
+                    if active {
+                        let next = self.fallback_folder();
+                        self.set_folder(next, window, cx);
+                    } else if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
                         self.selected = self.view_notes().first().map(|n| n.id.clone());
                         self.editor_note = None;
                         self.open_editor(window, cx);
@@ -2587,6 +2636,20 @@ impl NotesApp {
     /// refreshes the list.
     pub fn trash_restore(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(id) = self.store.restore_trash(file) {
+            if id.is_none() {
+                // a folder came back: if it is a built-in one that was deleted, show its row again
+                let title = crate::store::parse_trash_name(file).1;
+                let dir = match title.as_str() {
+                    "备忘录" => Some("iCloud/备忘录"),
+                    crate::store::QUICK_DIR => Some(crate::store::QUICK_DIR),
+                    _ => None,
+                };
+                if let Some(dir) = dir {
+                    if self.store.disk(dir).is_dir() {
+                        self.unhide_note_dir(dir);
+                    }
+                }
+            }
             self.notes = self.store.scan();
             self.extra_folders = Self::load_extras(&self.store);
             self.fp = self.store.fingerprint();
@@ -2660,6 +2723,7 @@ impl NotesApp {
         let Ok(id) = self.store.save(&note) else { return };
         note.id = id.clone();
         note.dirty = false;
+        self.unhide_note_dir(&note.dir);
         self.notes.push(note);
         self.fp = self.store.fingerprint();
         self.tag = TagFilter::default();

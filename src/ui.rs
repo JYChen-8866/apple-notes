@@ -1865,8 +1865,10 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
     let mut lib_rows: Vec<(usize, String, f32, usize)> = Vec::new();
     let mut section_headers: Vec<(String, f32, usize)> = Vec::new();
     let mut y = 51.5_f32;
-    rows.push((FolderId::Quick, y, "快速备忘录", 30.8));
-    y += 32.0;
+    if !this.is_hidden_builtin(FolderId::Quick) {
+        rows.push((FolderId::Quick, y, "快速备忘录", 30.8));
+        y += 32.0;
+    }
     let mut extras_top = 0.0_f32;
     if icloud_shown {
         let idx = icloud_idx.unwrap();
@@ -1875,8 +1877,10 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         let mut ry = icloud_hdr + 19.65;
         rows.push((FolderId::All, ry, "iCloud全部", 30.3));
         ry += 32.0;
-        rows.push((FolderId::Memo, ry, "备忘录", 30.8));
-        ry += 32.0;
+        if !this.is_hidden_builtin(FolderId::Memo) {
+            rows.push((FolderId::Memo, ry, "备忘录", 30.8));
+            ry += 32.0;
+        }
         for (f, label, label_left) in [
             (FolderId::Python, "Python", 50.0),
             (FolderId::Rust, "Rust", 50.0),
