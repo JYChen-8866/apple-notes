@@ -17,7 +17,7 @@ codesign --force --deep --sign - "$app" >/dev/null
 
 cd dist
 rm -f AppleNotes-macOS-arm64.zip AppleNotes-macOS-arm64.dmg
-ditto -c -k --keepParent AppleNotes.app AppleNotes-macOS-arm64.zip
+zip -qry -X AppleNotes-macOS-arm64.zip AppleNotes.app
 
 # ── styled dmg: background picture, the app on the left, Applications on the right ──
 stage="$root/dist/.dmg-stage"
