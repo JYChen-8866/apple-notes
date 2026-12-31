@@ -58,6 +58,14 @@ objc2-core-foundation = "=0.3.2"
 [lints]
 workspace = true
 
+[profile.release]
+# 最高性能：全量 LTO + 单 codegen unit；去掉符号表；panic 直接 abort（更小的二进制、更快）。
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [profile.dev]
 debug = "line-tables-only"
 
