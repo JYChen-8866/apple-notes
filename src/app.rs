@@ -2426,9 +2426,6 @@ impl NotesApp {
     /// 移出侧边栏: the library is kept on disk and in `libraries.json` as hidden.
     pub fn hide_library(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lib) = self.libraries.get_mut(idx) else { return };
-        if lib.is_icloud() {
-            return;
-        }
         lib.hidden = true;
         let prefix = format!("{}/", lib.dir);
         let memo = lib.memo_dir();
@@ -2473,10 +2470,6 @@ impl NotesApp {
     /// `.apple-notes/trash/` and the library's directory is removed; iCloud (the root) stays.
     pub fn delete_library(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lib) = self.libraries.get(idx).cloned() else { return };
-        if lib.is_icloud() {
-            self.lib_menu = None;
-            return;
-        }
         self.flush_save(cx);
         let prefix = format!("{}/", lib.dir);
         let ids: Vec<String> = self.notes.iter().filter(|n| n.dir.starts_with(&prefix)).map(|n| n.id.clone()).collect();
@@ -2491,6 +2484,26 @@ impl NotesApp {
         if self.pinned.iter().any(|p| ids.contains(p)) {
             self.pinned.retain(|p| !ids.contains(p));
             self.store.save_pinned(&self.pinned);
+        }
+        if lib.is_icloud() {
+            // iCloud is the root library: its notes are in the trash already, clear its folder and
+            // keep the entry hidden (so it doesn't come back or re-seed); 恢复已移出的文档库 brings
+            // back an empty iCloud folder.
+            let _ = self.store.remove_library_dir_lib(&lib.dir);
+            if let Some(l) = self.libraries.get_mut(idx) {
+                l.hidden = true;
+            }
+            self.store.save_libraries(&self.libraries);
+            self.store.ensure_library_dirs(&lib.dir);
+            self.lib_menu = None;
+            self.fp = self.store.fingerprint();
+            self.selected_extra = None;
+            if self.lib_folder.is_none() {
+                self.set_folder(FolderId::Memo, window, cx);
+            }
+            self.extra_folders = Self::load_extras(&self.store);
+            cx.notify();
+            return;
         }
         let _ = self.store.remove_library_dir(&lib.dir);
         self.libraries.remove(idx);

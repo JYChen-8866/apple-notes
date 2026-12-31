@@ -159,7 +159,7 @@ impl Store {
                 store.ensure_library_dirs(&lib.dir);
             }
         }
-        if !store.has_any_note() {
+        if !store.has_any_note() && !store.app_file(".seeded").exists() {
             store.seed();
         }
         // The library folder may have been moved (into iCloud 云盘 by hand, or by an older
@@ -756,6 +756,7 @@ impl Store {
         let img = self.root.join(ICLOUD_DIR).join(ASSETS).join(IMAGE_FILE);
         let _ = fs::create_dir_all(img.parent().unwrap());
         let _ = fs::write(&img, include_bytes!("../assets/editor_img.png"));
+        let _ = fs::write(self.app_file(".seeded"), "1");
         let img_abs = self.image_abs();
         for s in data::seed_notes() {
             let dir: &str = match s.folder.as_str() {
@@ -869,6 +870,12 @@ impl Store {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a user folder"));
         }
         let path = if dir == ICLOUD_DIR || dir.is_empty() { self.root.join(dir) } else { self.lib_root_by_key(dir) };
+        if path.is_dir() { fs::remove_dir_all(path) } else { Ok(()) }
+    }
+
+    /// Remove the iCloud library's folder (its notes are already in the trash).
+    pub fn remove_library_dir_lib(&self, dir: &str) -> io::Result<()> {
+        let path = self.lib_root_by_key(dir);
         if path.is_dir() { fs::remove_dir_all(path) } else { Ok(()) }
     }
 
@@ -1284,4 +1291,25 @@ fn next_path_token(s: &str) -> Option<(usize, usize, char)> {
         from = start0;
     }
     best
+}
+
+#[cfg(test)]
+mod folder_delete_tests {
+    use super::*;
+    #[test]
+    fn delete_icloud_user_folder_moves_to_trash() {
+        let root = std::env::temp_dir().join(format!("an-del-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let s = Store { root: root.clone() };
+        s.save_libraries(&s.load_libraries());
+        s.ensure_library_dirs(ICLOUD_DIR);
+        let dir = s.create_folder("工作").unwrap();
+        assert_eq!(dir, "iCloud/工作");
+        fs::write(root.join("iCloud/工作/a.md"), "x").unwrap();
+        s.trash_folder(&dir).unwrap();
+        assert!(!root.join("iCloud/工作").exists(), "folder should be moved to trash");
+        s.delete_folder(&dir).unwrap();
+        assert!(s.trash_entries().iter().any(|t| t.folder && t.title == "工作"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

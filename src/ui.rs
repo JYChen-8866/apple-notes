@@ -974,7 +974,7 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
     let is_icloud = lib.is_icloud();
     let hidden_count = this.libraries.iter().filter(|l| l.hidden).count();
     let has_restore = hidden_count > 0;
-    let rows_n = 1 + if is_icloud { 0 } else { 2 } + if has_restore { 1 } else { 0 };
+    let rows_n = 3 + if has_restore { 1 } else { 0 };
     let menu_w = 208.0_f32;
     let menu_h = 10.0 + 28.0 * rows_n as f32;
     let mx = m.x.clamp(6.0, (vw - menu_w - 6.0).max(6.0));
@@ -1007,14 +1007,12 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
         .flex()
         .flex_col()
         .child(item("lib-menu-new".into(), "新建文档库…".to_string(), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new_lib_dialog(window, cx))));
-    if !is_icloud {
-        let hide_idx = m.idx;
-        menu = menu.child(item("lib-menu-hide".into(), "移出侧边栏".to_string(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.hide_library(hide_idx, window, cx))));
-        let del_idx = m.idx;
-        menu = menu.child(
-            item("lib-menu-delete".into(), "删除文档库…".to_string(), true).on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| this.ask_delete_library(del_idx, cx))),
-        );
-    }
+    let hide_idx = m.idx;
+    menu = menu.child(item("lib-menu-hide".into(), "移出侧边栏".to_string(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.hide_library(hide_idx, window, cx))));
+    let del_idx = m.idx;
+    menu = menu.child(
+        item("lib-menu-delete".into(), "删除文档库…".to_string(), true).on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| this.ask_delete_library(del_idx, cx))),
+    );
     if has_restore {
         menu = menu.child(item("lib-menu-restore".into(), "恢复已移出的文档库 ›".to_string(), false).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
             if let Some(menu) = &mut this.lib_menu {
@@ -1029,13 +1027,13 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
     let fly_w = 250.0_f32;
     let fx = if mx + menu_w + 6.0 + fly_w <= vw - 6.0 { mx + menu_w + 4.0 } else { (mx - fly_w - 4.0).max(6.0) };
     let mut fly: Option<AnyElement> = None;
-    if m.confirm && !is_icloud {
+    if m.confirm {
         let n = this.count_lib(lib);
         let mut f = div()
             .id("lib-confirm")
             .absolute()
             .left(px(fx))
-            .top(px(my + 5.0 + 28.0))
+            .top(px(my + 5.0 + 56.0))
             .w(px(fly_w))
             .rounded(px(10.))
             .bg(ca(0xFAFAFA, 0.985))
@@ -1986,6 +1984,9 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         s = s.child(row);
     }
     for (i, e) in this.extra_folders.iter().enumerate() {
+        if !icloud_shown {
+            break;
+        }
         let top = extras_top + 32.0 * i as f32;
         let selected = this.tag.is_empty() && this.query.is_empty() && this.lib_folder.is_none() && this.selected_extra == Some(i);
         let count = this.count_extra(e);
