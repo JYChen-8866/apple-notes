@@ -855,7 +855,7 @@ impl Store {
                 let mut note = Note {
                     id: format!("{rel_dir}/{stem}.md"),
                     dir: rel_dir.clone(),
-                    title: stem.to_string(),
+                    title: data::display_title(&rel_dir, stem),
                     tags: Vec::new(),
                     date,
                     time,

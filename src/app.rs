@@ -991,7 +991,7 @@ impl NotesApp {
                 Ok(new_id) => {
                     if new_id != self.notes[idx].id {
                         self.notes[idx].id = new_id.clone();
-                        self.notes[idx].title = file_stem(&new_id);
+                        self.notes[idx].title = data::display_title(&self.notes[idx].dir, &file_stem(&new_id));
                         if self.selected.as_deref() == Some(id.as_str()) {
                             self.selected = Some(new_id.clone());
                         }

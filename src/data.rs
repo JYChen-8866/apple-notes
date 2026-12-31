@@ -507,6 +507,17 @@ pub fn file_name(title: &str) -> String {
     s
 }
 
+/// Display title for a note file stem: 快速备忘录's auto timestamps are saved as file names with
+/// full-width separators (`2026／12／31 14：49`, because `/` and `:` cannot appear in a file
+/// name); show them with the plain ASCII symbols the timestamp was written with.
+pub fn display_title(dir: &str, stem: &str) -> String {
+    if dir == "快速备忘录" {
+        stem.replace('／', "/").replace('：', ":")
+    } else {
+        stem.to_string()
+    }
+}
+
 /// `base (2)`, `base (3)` … — a duplicate's numbered file name.
 pub fn numbered(base: &str, n: u32) -> String {
     format!("{base} ({n})")
