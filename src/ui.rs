@@ -4891,7 +4891,6 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
     let f_ak = input_focused(&this.sync_access_input, window, cx);
     let f_sk = input_focused(&this.sync_secret_input, window, cx);
     let f_pp = input_focused(&this.sync_pass_input, window, cx);
-    let f_sid = input_focused(&this.sync_id_input, window, cx);
     let f_rcv = input_focused(&this.sync_recovery_input, window, cx);
 
     let status_ctrl = div()
@@ -4932,10 +4931,10 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
     }));
     let hint = if missing.is_empty() {
         format!(
-            "将同步 {} 个文档库：{}；远端目录：v1/{}/libs/<库名哈希>/（另一台设备填同一组 endpoint / bucket / prefix / sync_id / 口令 即可）",
+            "总空间：{}v1/ —— 将同步 {} 个子空间：{}（另一台设备填同一组 endpoint / bucket / prefix / 口令 即可，不需要其它 ID）",
+            if cfg.prefix.is_empty() { String::new() } else { format!("{}/", cfg.prefix.trim_matches('/')) },
             synced_names.len(),
-            if synced_names.is_empty() { "（无文档库）".to_string() } else { synced_names.join("、") },
-            cfg.sync_id
+            if synced_names.is_empty() { "（无子空间）".to_string() } else { synced_names.join("、") }
         )
     } else {
         format!("缺少配置：{}", missing.join("、"))
@@ -4962,7 +4961,6 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
         set_row("Secret Key", Some("保存在系统钥匙串（Keychain / Credential Manager），不写入 .conf/sync.json".to_string()), ai_secret_field("sync-secret", &this.sync_secret_input, f_sk, 260.)),
         set_row("口令", Some("端到端加密口令，保存在系统钥匙串、不会上传；请牢记并保存恢复码（丢失无法找回）".to_string()), ai_secret_field("sync-pass", &this.sync_pass_input, f_pp, 260.)),
         set_row("恢复码（可选）", Some("忘记口令或换设备时填恢复码代替口令；只在本次运行内存中使用，不落盘".to_string()), ai_secret_field("sync-recovery", &this.sync_recovery_input, f_rcv, 260.)),
-        set_row("Sync ID", Some("远端库 ID（自动生成）；换设备/从远端恢复时，填另一台设备这里显示的同一个值，再点「立即同步」".to_string()), ai_set_field("sync-id", &this.sync_id_input, f_sid, 260.)),
         set_row("状态", Some(hint), status_ctrl),
     ];
     let mut rows = rows;
@@ -4995,7 +4993,7 @@ fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp
         None,
         vec![set_row(
             "说明",
-            Some("同步是端到端加密的：远端只有密文、没有文件名。多设备编辑同一篇笔记会自动三路合并，冲突按确定性规则取舍并把落败版本存入历史；不会弹出冲突对话框。首次启用会生成 vault.json 与 sync_id；换设备时填写同一组配置与口令即可。".to_string()),
+            Some("同步是端到端加密的：远端只有密文、没有文件名。多设备编辑同一篇笔记会自动三路合并，冲突按确定性规则取舍并把落败版本存入历史；不会弹出冲突对话框。首次启用会生成 vault.json；换设备时填写同一组 S3 配置与口令（或恢复码）即可，所有子空间（含隐藏的与快速备忘录）会自动出现。".to_string()),
             set_button("sync-reset", "重新初始化远端", true, false)
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                     this.sync_reset_remote();

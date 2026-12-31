@@ -253,12 +253,12 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn base_sync_id(c: &SyncConfig) -> String {
-    if c.sync_id.trim().is_empty() {
-        "default".into()
-    } else {
-        c.sync_id.trim().to_string()
-    }
+/// The single 总空间 lives at `<prefix>/v1/`: there is no per-device/sync ID anymore.
+const ROOT_BASE: &str = "v1";
+const ALLSPACE_KEY: &str = "v1/all_space.json";
+
+fn space_engine_sync_id(space_id: &str) -> String {
+    format!("spaces/{space_id}")
 }
 
 fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, VaultKey), SyncError> {
@@ -285,19 +285,19 @@ struct LocalAllSpaceState {
     legacy_map: BTreeMap<String, String>,
 }
 
-fn allspace_state_path(root: &Path, base: &str) -> PathBuf {
-    crate::store::app_conf_dir(root).join("sync").join(base).join("all_space.local.json")
+fn allspace_state_path(root: &Path) -> PathBuf {
+    crate::store::app_conf_dir(root).join("sync").join("all_space.local.json")
 }
 
-fn load_allspace_state(root: &Path, base: &str) -> LocalAllSpaceState {
-    std::fs::read_to_string(allspace_state_path(root, base))
+fn load_allspace_state(root: &Path) -> LocalAllSpaceState {
+    std::fs::read_to_string(allspace_state_path(root))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
-fn save_allspace_state(root: &Path, base: &str, st: &LocalAllSpaceState) {
-    let p = allspace_state_path(root, base);
+fn save_allspace_state(root: &Path, st: &LocalAllSpaceState) {
+    let p = allspace_state_path(root);
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -553,85 +553,209 @@ fn reencrypt_legacy_manifest(
     Ok(())
 }
 
-/// A space committed by the old (buggy) migration may hold a raw legacy manifest whose AAD does
-/// not match its new path ("manifest decrypt failed"). Find the byte-identical legacy source,
-/// re-encrypt it into the space, and return true when repaired.
-fn repair_space_manifest(
+/// Merge a candidate (old-encrypted) manifest into the already-migrated manifest of the same
+/// space at `new_sync_id` (used when the same space_id — typically `quick` — exists in several
+/// old layouts/devices). Entries are unioned by path; re-encrypts candidate blobs to the new AAD.
+fn merge_manifest_into_new(
     remote: &dyn Remote,
     vk: &VaultKey,
     vault_id: &str,
-    base: &str,
-    engine_sync_id: &str,
-) -> Result<bool, SyncError> {
-    let key = format!("v1/{engine_sync_id}/manifest.bin");
-    let Some(o) = remote.get(&key)? else { return Ok(false) };
-    if notes_sync::decrypt_manifest(vk, vault_id, engine_sync_id, &o.body).is_ok() {
-        return Ok(false);
-    }
-    let prefix = format!("v1/{base}/");
-    let keys: Vec<String> = remote.list(&prefix)?.into_iter().map(|(k, _)| k).collect();
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    for k in &keys {
-        let Some(rel) = k.strip_prefix(&prefix) else { continue };
-        if rel == "manifest.bin" {
-            candidates.push((base.to_string(), k.clone()));
-        } else if let Some(rest) = rel.strip_prefix("libs/") {
-            if let Some(lk) = rest.strip_suffix("/manifest.bin") {
-                if !lk.is_empty() && !lk.contains('/') {
-                    candidates.push((format!("{base}/libs/{lk}"), k.clone()));
-                }
+    new_sync_id: &str,
+    candidate_decrypt_id: &str,
+    candidate_body: &[u8],
+) -> Result<(), SyncError> {
+    let key = format!("v1/{new_sync_id}/manifest.bin");
+    let Some(existing) = remote.get(&key)? else {
+        return reencrypt_legacy_manifest(remote, vk, vault_id, candidate_decrypt_id, candidate_body, new_sync_id);
+    };
+    let Ok(mut base_m) = notes_sync::decrypt_manifest(vk, vault_id, new_sync_id, &existing.body) else {
+        return reencrypt_legacy_manifest(remote, vk, vault_id, candidate_decrypt_id, candidate_body, new_sync_id);
+    };
+    let mut cand = notes_sync::decrypt_manifest(vk, vault_id, candidate_decrypt_id, candidate_body)?;
+    let mut reencrypt_blob = |old_blob: &str, plain_sha: &str| -> Result<String, SyncError> {
+        let old_key = format!("v1/{candidate_decrypt_id}/blobs/{}/{}", &old_blob[..2], old_blob);
+        let old_obj = remote
+            .get(&old_key)?
+            .ok_or_else(|| SyncError::CorruptBlob(format!("legacy blob missing: {old_key}")))?;
+        let plain = notes_sync::crypto::decrypt_blob(vk, vault_id, candidate_decrypt_id, plain_sha, &old_obj.body)?;
+        let (new_key, ct, _) = notes_sync::crypto::encrypt_blob(vk, vault_id, new_sync_id, &plain);
+        let new_obj_key = format!("v1/{new_sync_id}/blobs/{}/{}", &new_key[..2], new_key);
+        match remote.put_create(&new_obj_key, &ct)? {
+            PutOutcome::Written { .. } | PutOutcome::PreconditionFailed => {}
+        }
+        Ok(new_key)
+    };
+    for e in cand.entries.values_mut() {
+        let old_blob = e.blob.clone();
+        if let Ok(nb) = reencrypt_blob(&old_blob, &e.plain_sha) {
+            e.blob = nb;
+        } else if !e.deleted {
+            return Err(SyncError::CorruptBlob(format!("candidate blob missing for {}", e.path)));
+        }
+        let old_hist = std::mem::take(&mut e.history);
+        for h in old_hist {
+            if let Ok(nb) = reencrypt_blob(&h.blob, &h.plain_sha) {
+                e.history.push(notes_sync::HistoryRef { blob: nb, plain_sha: h.plain_sha });
             }
         }
     }
-    for (legacy_id, k) in candidates {
-        if let Some(src) = remote.get(&k)? {
-            if src.body == o.body {
-                reencrypt_legacy_manifest(remote, vk, vault_id, &legacy_id, &src.body, engine_sync_id)?;
-                return Ok(true);
+    let mut by_path: BTreeMap<String, String> = base_m.entries.iter().map(|(k, e)| (e.path.clone(), k.clone())).collect();
+    for (ck, ce) in cand.entries {
+        if let Some(ek) = by_path.get(&ce.path).cloned() {
+            let Some(ee) = base_m.entries.get(&ek) else { continue };
+            if ee.plain_sha == ce.plain_sha && ee.deleted == ce.deleted {
+                continue;
             }
+            if ce.deleted && !ee.deleted {
+                continue; // live beats tombstone
+            }
+            if ee.deleted && !ce.deleted {
+                base_m.entries.remove(&ek);
+                by_path.insert(ce.path.clone(), ck.clone());
+                base_m.entries.insert(ck, ce);
+                continue;
+            }
+            if ce.deleted && ee.deleted {
+                continue;
+            }
+            // Both live with different content: deterministic winner (larger plain_sha).
+            if ce.plain_sha >= ee.plain_sha {
+                base_m.entries.remove(&ek);
+                by_path.insert(ce.path.clone(), ck.clone());
+                base_m.entries.insert(ck, ce);
+            }
+        } else {
+            by_path.insert(ce.path.clone(), ck.clone());
+            base_m.entries.insert(ck, ce);
         }
     }
-    Ok(false)
+    let body = notes_sync::encrypt_manifest(vk, vault_id, new_sync_id, &base_m)?;
+    put_overwrite(remote, &key, &body)
 }
 
-/// First v2 sync against a bucket that only has v0.1.x objects: copy legacy per-library
-/// (`libs/<key>/…`) and single-library (`manifest.bin` + `blobs/…`) objects into
-/// `spaces/<space_id>/…`, and return the registry describing them.
-fn migrate_legacy(
-    base: &str,
-    old_library_id: &str,
+/// First v3 sync: the bucket still holds objects from the v0.2 (`v1/<sync_id>/all_space.json` +
+/// `v1/<sync_id>/spaces/<id>/…`) and/or v0.1.x (`v1/<sync_id>/libs/<key>/…`, `v1/<sync_id>/manifest.bin`)
+/// layouts. Merge everything found into the single new 总空间 (`v1/all_space.json` +
+/// `v1/spaces/<space_id>/…`), re-encrypting manifest/blobs from their old path-bound AAD to the
+/// new `spaces/<space_id>` AAD. Old objects are left in place as a backup.
+fn migrate_all_old(
     remote: &dyn Remote,
     hdr: &VaultHeader,
     vk: &VaultKey,
-    libs: &mut [crate::store::Library],
-    state: &mut LocalAllSpaceState,
 ) -> Result<AllSpace, SyncError> {
-    let mut out = AllSpace::empty();
-    let prefix = format!("v1/{base}/");
-    let keys: Vec<String> = remote.list(&prefix)?.into_iter().map(|(k, _)| k).collect();
-    let mut rels: Vec<String> = keys
-        .iter()
-        .filter_map(|k| k.strip_prefix(&prefix).map(|s| s.to_string()))
+    let vault_id = &hdr.vault_id;
+    let raw = remote.list("v1/")?;
+    let rels: Vec<String> = raw
+        .into_iter()
+        .filter_map(|(k, _)| k.strip_prefix("v1/").map(|x| x.to_string()))
         .collect();
-    rels.sort();
 
-    // 1. Legacy per-library layout: libs/<legacy_key>/<rest>
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Legacy manifest candidates (for repairing raw-copied old manifests with mismatched AAD).
+    let mut legacy_manifests: Vec<(String /*legacy_sync_id*/, String /*key*/)> = Vec::new();
     for rel in &rels {
-        if let Some(rest) = rel.strip_prefix("libs/") {
-            if let Some((key, suffix)) = rest.split_once('/') {
-                if !key.is_empty() && !suffix.is_empty() {
-                    groups.entry(key.to_string()).or_default().push(suffix.to_string());
+        if rel == "all_space.json" {
+            continue;
+        }
+        let segs: Vec<&str> = rel.split('/').collect();
+        if segs.len() == 2 && segs[1] == "manifest.bin" {
+            legacy_manifests.push((segs[0].to_string(), format!("v1/{rel}")));
+        } else if segs.len() == 4 && segs[1] == "libs" && segs[3] == "manifest.bin" {
+            legacy_manifests.push((format!("{}/libs/{}", segs[0], segs[2]), format!("v1/{rel}")));
+        }
+    }
+
+    let mut out = AllSpace::empty();
+    let mut live_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut handled_sids: BTreeSet<String> = BTreeSet::new();
+
+    // Resolve an old manifest: decrypt with its old sync id, or (raw-copied broken case) find a
+    // byte-identical legacy source that decrypts with its legacy AAD. Returns (decrypt_id, body).
+    let resolve = |old_sync_id: &str, body: &[u8]| -> Option<(String, Vec<u8>)> {
+        if notes_sync::decrypt_manifest(vk, vault_id, old_sync_id, body).is_ok() {
+            return Some((old_sync_id.to_string(), body.to_vec()));
+        }
+        for (lid, key) in &legacy_manifests {
+            if let Ok(Some(o)) = remote.get(key) {
+                if o.body == body && notes_sync::decrypt_manifest(vk, vault_id, lid, &o.body).is_ok() {
+                    return Some((lid.clone(), o.body));
                 }
             }
         }
+        None
+    };
+    let count_live = |decrypt_id: &str, body: &[u8]| -> usize {
+        notes_sync::decrypt_manifest(vk, vault_id, decrypt_id, body)
+            .map(|m| m.entries.values().filter(|e| !e.deleted).count())
+            .unwrap_or(0)
+    };
+
+    // 1. v0.2 registries: v1/<sid>/all_space.json
+    let mut old_registry_sids: Vec<String> = rels
+        .iter()
+        .filter_map(|rel| {
+            let mut it = rel.split('/');
+            let sid = it.next()?;
+            let file = it.next()?;
+            if file == "all_space.json" && it.next().is_none() && !sid.is_empty() {
+                Some(sid.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    old_registry_sids.sort();
+    old_registry_sids.dedup();
+    for sid in &old_registry_sids {
+        handled_sids.insert(sid.clone());
+        let Some(obj) = remote.get(&format!("v1/{sid}/all_space.json"))? else { continue };
+        let Ok(old) = decrypt_allspace(vk, vault_id, sid, &obj.body) else { continue };
+        for (space_id, meta) in old.spaces {
+            if meta.kind == SpaceKind::Library && meta.name == crate::store::QUICK_DIR {
+                // Old migration duplicated 快速备忘录 as a library; the built-in quick space wins.
+                continue;
+            }
+            let old_engine = format!("{sid}/spaces/{space_id}");
+            let Some(man) = remote.get(&format!("v1/{old_engine}/manifest.bin"))? else { continue };
+            let Some((decrypt_id, body)) = resolve(&old_engine, &man.body) else { continue };
+            let live = count_live(&decrypt_id, &body);
+            let new_engine = space_engine_sync_id(&space_id);
+            if let Some(prev) = live_counts.get(&space_id) {
+                merge_manifest_into_new(remote, vk, vault_id, &new_engine, &decrypt_id, &body)?;
+                live_counts.insert(space_id.clone(), prev + live);
+                continue;
+            }
+            if live > 0 || decrypt_id != old_engine {
+                reencrypt_legacy_manifest(remote, vk, vault_id, &decrypt_id, &body, &new_engine)?;
+            }
+            let mut m = meta;
+            m.space_id = space_id.clone();
+            if space_id == QUICK_SPACE_ID {
+                m.kind = SpaceKind::Quick;
+                m.name = crate::store::QUICK_DIR.into();
+            }
+            out.spaces.insert(space_id.clone(), m);
+            live_counts.insert(space_id, live);
+        }
     }
-    for (idx, (legacy_key, suffixes)) in groups.iter().enumerate() {
+
+    // 2. v0.1.x per-library layout: v1/<sid>/libs/<key>/manifest.bin (+ optional lib.json)
+    let mut lib_groups: BTreeMap<(String, String), ()> = BTreeMap::new();
+    for rel in &rels {
+        let segs: Vec<&str> = rel.split('/').collect();
+        if segs.len() >= 4 && segs[1] == "libs" && !segs[2].is_empty() {
+            lib_groups.insert((segs[0].to_string(), segs[2].to_string()), ());
+        }
+    }
+    for ((sid, key), ()) in lib_groups {
+        let legacy_sync_id = format!("{sid}/libs/{key}");
+        let Some(man) = remote.get(&format!("v1/{legacy_sync_id}/manifest.bin"))? else { continue };
+        let Ok(parsed) = notes_sync::decrypt_manifest(vk, vault_id, &legacy_sync_id, &man.body) else { continue };
+        let live = parsed.entries.values().filter(|e| !e.deleted).count();
+        // Display name from legacy lib.json when available.
         let mut name: Option<String> = None;
-        let meta_key = format!("v1/{base}/libs/{legacy_key}/lib.json");
-        if let Some(obj) = remote.get(&meta_key)? {
-            let aad = format!("lib-meta-v1:{}:{base}/libs/{legacy_key}", hdr.vault_id).into_bytes();
-            if let Ok(plain) = vault_open(vk, &aad, &obj.body) {
+        if let Some(meta_obj) = remote.get(&format!("v1/{legacy_sync_id}/lib.json"))? {
+            let aad = format!("lib-meta-v1:{vault_id}:{legacy_sync_id}").into_bytes();
+            if let Ok(plain) = vault_open(vk, &aad, &meta_obj.body) {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) {
                     if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
                         if !n.trim().is_empty() {
@@ -641,81 +765,84 @@ fn migrate_legacy(
                 }
             }
         }
-        let matched_pos = libs.iter().position(|l| {
-            l.id != QUICK_SPACE_ID
-                && (legacy_library_key(l) == *legacy_key || name.as_deref() == Some(l.name.as_str()))
-        });
-        if name.is_none() {
-            name = matched_pos.map(|p| libs[p].name.clone()).or_else(|| Some(legacy_key.clone()));
-        }
-        let name = name.unwrap_or_else(|| legacy_key.clone());
-        let space_id = match matched_pos {
-            Some(p) => {
-                if libs[p].space_id.trim().is_empty() {
-                    libs[p].space_id = uuid::Uuid::now_v7().to_string();
+        let is_quick = key == QUICK_SPACE_ID || name.as_deref() == Some(crate::store::QUICK_DIR);
+        let (space_id, kind, final_name) = if is_quick {
+            (QUICK_SPACE_ID.to_string(), SpaceKind::Quick, crate::store::QUICK_DIR.to_string())
+        } else {
+            // Already migrated from a v0.2 registry with the same display name? keep that one.
+            if let Some(n) = &name {
+                if out.spaces.values().any(|m| m.kind == SpaceKind::Library && m.name == *n) {
+                    continue;
                 }
-                libs[p].space_id.clone()
             }
-            None => uuid::Uuid::now_v7().to_string(),
+            (format!("legacy-{key}"), SpaceKind::Library, name.unwrap_or_else(|| key.clone()))
         };
-        let legacy_sync_id = format!("{base}/libs/{legacy_key}");
-        let legacy_manifest_key = format!("v1/{legacy_sync_id}/manifest.bin");
-        if let Some(obj) = remote.get(&legacy_manifest_key)? {
-            let new_sync_id = format!("{base}/spaces/{space_id}");
-            reencrypt_legacy_manifest(remote, vk, &hdr.vault_id, &legacy_sync_id, &obj.body, &new_sync_id)?;
+        let new_engine = space_engine_sync_id(&space_id);
+        if let Some(prev) = live_counts.get(&space_id) {
+            merge_manifest_into_new(remote, vk, vault_id, &new_engine, &legacy_sync_id, &man.body)?;
+            live_counts.insert(space_id.clone(), prev + live);
+            continue;
         }
-        let (hide, hint_path, order) = match matched_pos {
-            Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
-            None => (false, None, 1000 + idx as u32),
-        };
+        reencrypt_legacy_manifest(remote, vk, vault_id, &legacy_sync_id, &man.body, &new_engine)?;
         out.spaces.insert(
             space_id.clone(),
-            SpaceMeta { space_id: space_id.clone(), name, hide, deleted: false, kind: SpaceKind::Library, order, hint_path, touched: 0 },
+            SpaceMeta {
+                space_id: space_id.clone(),
+                name: final_name,
+                hide: false,
+                deleted: false,
+                kind,
+                order: out.spaces.len() as u32,
+                hint_path: None,
+                touched: 0,
+            },
         );
-        state.legacy_map.insert(legacy_key.clone(), space_id);
+        live_counts.insert(space_id, live);
     }
 
-    // 2. Legacy single-library layout (v0.1.6): manifest.bin + blobs/...
-    if rels.iter().any(|r| r == "manifest.bin") {
-        // If the matching library was already migrated from the newer libs/<key>/ layout, do not
-        // overwrite its space with the stale single-library manifest.
-        let already_pos = libs.iter().position(|l| {
-            l.id != QUICK_SPACE_ID
-                && !l.space_id.trim().is_empty()
-                && out.spaces.contains_key(&l.space_id)
-                && (l.id == old_library_id || (l.is_icloud() && old_library_id == "icloud"))
-        });
-        if already_pos.is_some() {
-            return Ok(out);
-        }
-        let matched_pos = libs
-            .iter()
-            .position(|l| l.id != QUICK_SPACE_ID && (l.id == old_library_id || (l.is_icloud() && old_library_id == "icloud")));
-        let name = matched_pos.map(|p| libs[p].name.clone()).unwrap_or_else(|| "恢复的文档库".to_string());
-        let space_id = match matched_pos {
-            Some(p) => {
-                if libs[p].space_id.trim().is_empty() {
-                    libs[p].space_id = uuid::Uuid::now_v7().to_string();
-                }
-                libs[p].space_id.clone()
+    // 3. v0.1.6 single-library layout: v1/<sid>/manifest.bin (only for sids without registry/libs)
+    let mut single_sids: Vec<String> = rels
+        .iter()
+        .filter_map(|rel| {
+            let mut it = rel.split('/');
+            let sid = it.next()?;
+            let file = it.next()?;
+            if file == "manifest.bin" && it.next().is_none() && !sid.is_empty() {
+                Some(sid.to_string())
+            } else {
+                None
             }
-            None => uuid::Uuid::now_v7().to_string(),
-        };
-        let legacy_manifest_key = format!("v1/{base}/manifest.bin");
-        if let Some(obj) = remote.get(&legacy_manifest_key)? {
-            let new_sync_id = format!("{base}/spaces/{space_id}");
-            reencrypt_legacy_manifest(remote, vk, &hdr.vault_id, base, &obj.body, &new_sync_id)?;
+        })
+        .collect();
+    single_sids.sort();
+    single_sids.dedup();
+    for sid in single_sids {
+        if handled_sids.contains(&sid) {
+            continue;
         }
-        let (hide, hint_path, order) = match matched_pos {
-            Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
-            None => (false, None, 2000),
-        };
+        let Some(man) = remote.get(&format!("v1/{sid}/manifest.bin"))? else { continue };
+        let Ok(parsed) = notes_sync::decrypt_manifest(vk, vault_id, &sid, &man.body) else { continue };
+        let live = parsed.entries.values().filter(|e| !e.deleted).count();
+        if live == 0 {
+            continue;
+        }
+        let space_id = format!("legacy-{}", &sid[..sid.len().min(8)]);
+        reencrypt_legacy_manifest(remote, vk, vault_id, &sid, &man.body, &space_engine_sync_id(&space_id))?;
         out.spaces.insert(
             space_id.clone(),
-            SpaceMeta { space_id: space_id.clone(), name, hide, deleted: false, kind: SpaceKind::Library, order, hint_path, touched: 0 },
+            SpaceMeta {
+                space_id,
+                name: "恢复的文档库".into(),
+                hide: false,
+                deleted: false,
+                kind: SpaceKind::Library,
+                order: out.spaces.len() as u32,
+                hint_path: None,
+                touched: 0,
+            },
         );
-        state.legacy_map.insert(String::new(), space_id);
     }
+
     Ok(out)
 }
 
@@ -763,9 +890,8 @@ fn run_all_round_inner(
 ) -> Result<(), SyncError> {
     let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| SyncError::Config(e.to_string()))?);
     let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
-    let base = base_sync_id(c);
-    let key = format!("v1/{base}/all_space.json");
-    let mut lstate = load_allspace_state(root, &base);
+    let key = ALLSPACE_KEY.to_string();
+    let mut lstate = load_allspace_state(root);
     let mut libs = load_sync_libraries(root);
 
     // Fetch + merge + CAS commit the registry (retry on 412).
@@ -775,12 +901,11 @@ fn run_all_round_inner(
     for _attempt in 0..5 {
         let current = remote.get(&key)?;
         let (remote_reg, etag) = match &current {
-            Some(o) => (decrypt_allspace(&vk, &hdr.vault_id, &base, &o.body)?, Some(o.etag.clone())),
+            Some(o) => (decrypt_allspace(&vk, &hdr.vault_id, ROOT_BASE, &o.body)?, Some(o.etag.clone())),
             None => {
                 if !migrated && lstate.snapshot.is_none() {
                     migrated = true;
-                    let m = migrate_legacy(&base, &c.library_id, remote.as_ref(), &hdr, &vk, &mut libs, &mut lstate)?;
-                    save_sync_libraries(root, &libs);
+                    let m = migrate_all_old(remote.as_ref(), &hdr, &vk)?;
                     (m, None)
                 } else {
                     (AllSpace::empty(), None)
@@ -798,7 +923,7 @@ fn run_all_round_inner(
         };
         if differs {
             merged.seq = remote_reg.seq + 1;
-            let body = encrypt_allspace(&vk, &hdr.vault_id, &base, &merged)?;
+            let body = encrypt_allspace(&vk, &hdr.vault_id, ROOT_BASE, &merged)?;
             let res = match &etag {
                 Some(e) => remote.put_update(&key, &body, e),
                 None => remote.put_create(&key, &body),
@@ -846,12 +971,8 @@ fn run_all_round_inner(
         let focus_rel = focus.and_then(|p| p.strip_prefix(&dir_prefix).map(|s| s.to_string()));
         let lib_root = lib.disk_root(root);
         let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
-        let engine_sync_id = format!("{base}/spaces/{sid}");
-        let state_dir = crate::store::app_conf_dir(root).join("sync").join(&base).join("spaces").join(sid);
-        // Repair a space whose manifest was copied by the old migration without re-encrypting.
-        if let Ok(true) = repair_space_manifest(remote.as_ref(), &vk, &hdr.vault_id, &base, &engine_sync_id) {
-            rep.logs.push(format!("修复 {} 的 manifest 加密绑定", lib.name));
-        }
+        let engine_sync_id = space_engine_sync_id(sid);
+        let state_dir = crate::store::app_conf_dir(root).join("sync").join("spaces").join(sid);
         match sync_once_worker(c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
             Ok((outcome, changed)) => {
                 if let RoundSummary::Synced(st) = &outcome {
@@ -893,7 +1014,7 @@ fn run_all_round_inner(
             }
         }
         merged.seq = merged.seq.saturating_add(1);
-        if let Ok(body) = encrypt_allspace(&vk, &hdr.vault_id, &base, &merged) {
+        if let Ok(body) = encrypt_allspace(&vk, &hdr.vault_id, ROOT_BASE, &merged) {
             match &etag_final {
                 Some(e) => {
                     let _ = remote.put_update(&key, &body, e);
@@ -906,7 +1027,7 @@ fn run_all_round_inner(
     }
 
     lstate.snapshot = Some(merged);
-    save_allspace_state(root, &base, &lstate);
+    save_allspace_state(root, &lstate);
     Ok(())
 }
 
@@ -964,15 +1085,13 @@ fn run_worker(
         match cmd {
             SyncCmd::Stop => break,
             SyncCmd::Renamed { old, new } => {
-                let c = cfg.lock().unwrap().clone();
-                let base = base_sync_id(&c);
                 for lib in load_sync_libraries(&root) {
                     if lib.space_id.trim().is_empty() {
                         continue;
                     }
                     let prefix = format!("{}/", lib.dir);
                     if let (Some(o), Some(n)) = (old.strip_prefix(&prefix), new.strip_prefix(&prefix)) {
-                        let state_dir = crate::store::app_conf_dir(&root).join("sync").join(&base).join("spaces").join(&lib.space_id);
+                        let state_dir = crate::store::app_conf_dir(&root).join("sync").join("spaces").join(&lib.space_id);
                         let store = notes_sync::state::StateStore::new(state_dir);
                         if let Err(e) = notes_sync::engine::rename_in_state(&store, o, n) {
                             send(SyncEvent::Log(format!("记录改名失败（{}）：{e}", lib.name)));
@@ -1114,9 +1233,6 @@ impl SyncController {
     pub fn update(&mut self, f: impl FnOnce(&mut SyncConfig)) {
         let mut g = self.cfg.lock().unwrap();
         f(&mut g);
-        if g.sync_id.trim().is_empty() {
-            g.sync_id = uuid::Uuid::now_v7().to_string();
-        }
         g.save(&self.root);
         if !g.enabled {
             self.status = SyncStatus::Disabled;

@@ -1,4 +1,15 @@
-# all_space 同步模型（v2 设计）
+# all_space 同步模型（v3 设计）
+
+**v0.3 定稿（2026-12-31）——彻底去掉 Sync ID**：一个 `<prefix>` 下只有一个总空间：
+`v1/all_space.json` + `v1/spaces/<space_id>/{manifest.bin,blobs/…}`（engine sync_id = `spaces/<space_id>`，
+all_space AAD base = `v1`）；配置只剩 endpoint/region/bucket/prefix/AK/SK/口令。任何填了同一组 S3 配置 +
+口令的设备天然共享同一个总空间，不再有 per-device sync_id 错配问题。本地 state：`.conf/sync/all_space.local.json`
+与 `.conf/sync/spaces/<space_id>/`。首次同步若 `v1/all_space.json` 不存在，自动扫描 v1 下所有旧布局
+（v0.2 的多个 `v1/<sid>/all_space.json`+`spaces/`、v0.1 的 `libs/<key>/` 与单库 `manifest.bin`）合并迁移：
+manifest/blobs 用旧 AAD 解密、用新 `spaces/<space_id>` AAD 重加密；同 space_id（如 quick）跨旧布局按 path 并集合并；
+旧迁移产生的「快速备忘录」library 副本跳过。已用真实桶隔离 prefix 验证：两台设备仅填同一组 S3 配置 + 口令
+（无任何 ID）互相同步；两个旧 sync_id 的 registry + legacy libs 合并后，`note`/`文档B`/`旧库`/quick(A+B 速记并集)
+全部出现在两台机器，`manifest decrypt failed` 已消除。
 
 **实现状态（2026-12-31）**：`notes-sync::allspace`（AllSpace/SpaceMeta/加密/3-way 合并 + 5 个单测）已实现；
 `src/sync.rs` worker 已改为 v2：all_space 拉取/合并/CAS 提交、按 space_id 对齐本地库（自动建库 /

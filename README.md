@@ -20,7 +20,7 @@
   重叠冲突按确定性内容 hash 裁决，落败版本写进 `history`；永不弹出冲突对话框。
 - 提交：单 `manifest.bin` + `If-Match` 条件写（CAS）；blob 内容寻址不可变；崩溃安全用
   `commit-intent.json` + `apply-journal.json` + staging 事务恢复（见 `docs/s3-sync-implementation.md`）。
-- 配置在 `.conf/sync.json`（endpoint/region/bucket/prefix/access key/sync_id）；Secret Key 与口令存系统钥匙串（Keychain / Credential Manager），恢复码只会在内存中用于解锁。同步对象为 iCloud 文档库。
+- 一个 bucket/prefix = 一个「总空间」：`v1/all_space.json` 登记所有子空间（文档库、隐藏库、快速备忘录），全部自动同步；不再需要 Sync ID。配置只有 endpoint/region/bucket/prefix/access key；Secret Key 与口令存系统钥匙串（Keychain / Credential Manager），恢复码只在内存中用于解锁。
 
 ```sh
 cargo test -p notes-sync                      # 单元测试 + 多设备/崩溃注入模拟器

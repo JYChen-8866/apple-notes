@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.6)"
         required: true
-        default: "v0.2.1"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -72,6 +72,8 @@ jobs:
             - iOS 版需从源码用 `ios/run-sim.sh` 构建。
 
             ### 更新内容
+            - **同步简化为一个「总空间」**：彻底去掉 Sync ID / 选库 / 库名哈希等配置——每台设备只填同一组 S3 配置（endpoint/region/bucket/prefix/AccessKey/SecretKey）与口令（或恢复码），就自动共享同一个 `v1/all_space.json` 总空间；里面的所有子空间（文档库 + 隐藏库 + 快速备忘录）全部自动同步。
+            - 旧数据自动并入总空间：自动扫描并合并 v0.2（多个 `v1/<旧sync_id>/all_space.json` + `spaces/`，含两端的 `quick` 合并）与 v0.1.x（`libs/<key>/`、单库 `manifest.bin`）到 `v1/all_space.json` + `v1/spaces/<space_id>/`，manifest/blob 按新路径 AAD 重新加密；旧对象保留备份。
             - **修复 v0.2.0 迁移后 "manifest decrypt failed"**：v0.1.x 旧对象迁移到 `spaces/<space_id>/` 时改为用旧 AAD 解密、再用新路径重新加密 manifest 与全部 blob（不再原样复制）；已由旧版本复制过的 manifest 会在同步时自动识别并修复。
             - 云同步（S3 兼容存储，端到端加密）：纯 Rust `notes-sync` 引擎 + 设置 › 同步；Argon2id + XChaCha20-Poly1305，三路自动合并、无冲突弹窗，`If-Match` 条件写 + 崩溃恢复事务；Secret Key / 口令存系统钥匙串，支持恢复码与 Sync ID 跨设备恢复。
             - **同步模型升级 all_space（v2）**：远端一份加密的 `all_space.json` 登记所有 space（文档库），每个 space 有稳定 `space_id`（UUID，改名/换路径/换系统都不变）；`hide` 只影响侧边栏显示，**隐藏的 space 内容照常同步**；`locate` 路径只存本机（macOS/Windows 可各不相同）。

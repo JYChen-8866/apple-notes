@@ -555,7 +555,6 @@ pub struct NotesApp {
     pub sync_access_input: Entity<InputState>,
     pub sync_secret_input: Entity<InputState>,
     pub sync_pass_input: Entity<InputState>,
-    pub sync_id_input: Entity<InputState>,
     pub sync_recovery_input: Entity<InputState>,
     sync_task: Option<Task<()>>,
     /// The list column's scrollbar: auto-hide fade + thumb grab while dragged.
@@ -723,34 +722,8 @@ impl NotesApp {
         .detach();
 
         // ── S3 同步: worker + config inputs (iCloud 文档库) ──
-        let mut sync_cfg = crate::sync::SyncConfig::load(&store.root);
-        // The built-in `icloud` library is hidden/empty on most installs; if the config still
-        // points at it (old default), move to the first visible library automatically.
-        let explicit_fix = if sync_cfg.library_id == "icloud" || sync_cfg.library_id.trim().is_empty() {
-            let libs = store.load_libraries();
-            let icloud_visible = libs.iter().any(|l| l.id == "icloud" && !l.hidden);
-            if icloud_visible {
-                None
-            } else {
-                libs.iter().find(|l| !l.hidden).map(|l| l.id.clone())
-            }
-        } else {
-            None
-        };
-        if let Some(id) = &explicit_fix {
-            sync_cfg.library_id = id.clone();
-        }
-        let mut sync = crate::sync::SyncController::new(sync_cfg.clone(), store.root.clone());
-        if explicit_fix.is_some() {
-            sync.update(|c| {
-                if let Some(id) = &explicit_fix {
-                    c.library_id = id.clone();
-                }
-            });
-        }
-        if sync_cfg.sync_id.is_empty() {
-            sync.update(|c| { if c.sync_id.is_empty() { c.sync_id = uuid::Uuid::now_v7().to_string(); } });
-        }
+        let sync_cfg = crate::sync::SyncConfig::load(&store.root);
+        let sync = crate::sync::SyncController::new(sync_cfg.clone(), store.root.clone());
         let mk_sync_input = |window: &mut Window, cx: &mut Context<NotesApp>, value: &str, ph: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).clean_on_escape().default_value(value.to_string()))
         };
@@ -769,8 +742,6 @@ impl NotesApp {
         let sync_access_input = mk_sync_input(window, cx, &sync_cfg.access_key, "Access Key ID");
         let sync_secret_input = mk_sync_secret(window, cx, &sync_cfg.secret_key, "Secret Access Key");
         let sync_pass_input = mk_sync_secret(window, cx, &sync_cfg.passphrase, "端到端加密口令");
-        let sync_id_val = sync.config().sync_id;
-        let sync_id_input = mk_sync_input(window, cx, &sync_id_val, "sync_id（换设备时填另一台设备的）");
         let sync_recovery_input = mk_sync_secret(window, cx, "", "恢复码（忘记口令/新设备时填写，仅内存使用）");
         macro_rules! sync_sub {
             ($input:ident, $field:ident) => {{
@@ -798,18 +769,6 @@ impl NotesApp {
                     let v = input.read(cx).value().trim().to_string();
                     if this.sync.config().secret_key != v {
                         this.sync.update(|c| c.secret_key = v.clone());
-                    }
-                }
-                cx.notify();
-            })
-            .detach();
-        }
-        {
-            cx.subscribe_in(&sync_id_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::Blur) {
-                    let v = input.read(cx).value().trim().to_string();
-                    if this.sync.config().sync_id != v {
-                        this.sync.update(|c| c.sync_id = v.clone());
                     }
                 }
                 cx.notify();
@@ -946,7 +905,6 @@ impl NotesApp {
             sync_access_input,
             sync_secret_input,
             sync_pass_input,
-            sync_id_input,
             sync_recovery_input,
             sync_task: None,
             list_bar: std::rc::Rc::new(ui::ListBar::default()),
