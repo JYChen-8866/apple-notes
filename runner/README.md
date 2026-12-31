@@ -37,7 +37,13 @@ In the app: 设置 › AI 助手 › Runner URL / Runner Token (or env `APPLE_NO
 | `RUNNER_MAX_CONCURRENCY` | `4` | concurrent jobs (extra requests get 429) |
 
 Supported languages: `python` / `python3` / `py`, `bash` / `sh` / `shell` / `zsh`, `node` / `js` /
-`javascript`. Limits: code ≤ 100 KB, timeout 0.5–30 s (default 10 s), output ≤ 256 KB per stream.
+`javascript`, `rust` / `rs`. Limits: code ≤ 200 KB, timeout 0.5–30 s (default 10 s), output ≤ 256 KB per stream.
+
+Rust runs compile then execute: local mode invokes `RUNNER_RUSTC` (default `rustc` on PATH, with
+`RUSTUP_HOME`/`CARGO_HOME` set to a readable minimal toolchain; on the cc server:
+`/opt/rust/cargo/bin/rustc`, 1.100.1); docker mode uses the `rust:1-slim` image with
+`rustc --edition=2021 -O /work/main.rs -o /tmp/main && /tmp/main`. Compile diagnostics stream as
+stderr; a failed compile ends with the compiler's exit code.
 
 ## Production: docker sandbox behind HTTPS
 

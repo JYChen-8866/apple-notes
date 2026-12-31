@@ -2496,7 +2496,7 @@ impl NotesApp {
             }
         };
         let Some((block_id, lang, code)) = found else {
-            self.run_panel = Some(RunPanel::error(0, String::new(), "把光标放到代码块里再运行（支持 python / bash / node）"));
+            self.run_panel = Some(RunPanel::error(0, String::new(), "把光标放到代码块里再运行（支持 python / bash / node / rust）"));
             cx.notify();
             return;
         };

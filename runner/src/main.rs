@@ -10,6 +10,7 @@
 //!   RUNNER_ADDR         listen address (default 127.0.0.1:8790)
 //!   RUNNER_TOKEN        required Bearer token (empty = no auth; set it in production!)
 //!   RUNNER_SANDBOX      `docker` (recommended: locked-down container) or `local` (dev only)
+//!   RUNNER_RUSTC        rustc for Rust code blocks (default `rustc` on PATH)
 //!   RUNNER_MAX_CONCURRENCY  concurrent jobs (default 4)
 //!
 //! In `docker` mode each run is a fresh container: --network none, read-only rootfs, tmpfs /tmp,
@@ -36,7 +37,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
-const MAX_CODE: usize = 100_000;
+const MAX_CODE: usize = 200_000;
 const MAX_OUT_BYTES: usize = 256 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 30_000;
@@ -77,6 +78,7 @@ enum Lang {
     Python,
     Bash,
     Node,
+    Rust,
 }
 
 impl Lang {
@@ -85,6 +87,7 @@ impl Lang {
             "python" | "python3" | "py" => Some(Lang::Python),
             "bash" | "sh" | "shell" | "zsh" => Some(Lang::Bash),
             "node" | "nodejs" | "js" | "javascript" => Some(Lang::Node),
+            "rust" | "rs" => Some(Lang::Rust),
             _ => None,
         }
     }
@@ -93,6 +96,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Bash => "bash",
             Lang::Node => "node",
+            Lang::Rust => "rust",
         }
     }
     fn file(self) -> &'static str {
@@ -100,6 +104,7 @@ impl Lang {
             Lang::Python => "main.py",
             Lang::Bash => "main.sh",
             Lang::Node => "main.js",
+            Lang::Rust => "main.rs",
         }
     }
     fn local_program(self) -> &'static str {
@@ -107,6 +112,7 @@ impl Lang {
             Lang::Python => "python3",
             Lang::Bash => "bash",
             Lang::Node => "node",
+            Lang::Rust => "rustc",
         }
     }
     fn docker_image(self) -> &'static str {
@@ -114,6 +120,7 @@ impl Lang {
             Lang::Python => "python:3.12-slim",
             Lang::Bash => "debian:bookworm-slim",
             Lang::Node => "node:22-slim",
+            Lang::Rust => "rust:1-slim",
         }
     }
 }
@@ -170,7 +177,7 @@ async fn run(
     let Some(lang) = Lang::parse(&req.language) else {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("unsupported language: {} (supported: python, bash, node)", req.language)})),
+            Json(json!({"error": format!("unsupported language: {} (supported: python, bash, node, rust)", req.language)})),
         ));
     };
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(500, MAX_TIMEOUT_MS);
@@ -229,21 +236,71 @@ async fn execute(job: Job, sandbox: Sandbox, tx: mpsc::Sender<Result<Event, Infa
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return;
     }
+    // Rust in local mode: compile first (diagnostics streamed), then run the binary.
+    if job.lang == Lang::Rust && sandbox == Sandbox::Local {
+        let rustc = env_or("RUNNER_RUSTC", "rustc");
+        let compile = Command::new(&rustc)
+            .args(["--edition=2021", "-O", "-o", "main", job.lang.file()])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output();
+        let start = Instant::now();
+        match tokio::time::timeout(Duration::from_millis(job.timeout_ms.max(5_000)), compile).await {
+            Err(_) => {
+                let _ = send(&tx, json!({"type": "stderr", "text": "rustc 编译超时\n"})).await;
+                let _ = send(&tx, json!({"type": "exit", "code": null, "duration_ms": start.elapsed().as_millis() as u64, "timed_out": true})).await;
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return;
+            }
+            Ok(Err(e)) => {
+                let _ = send(&tx, json!({"type": "error", "message": format!("无法启动 {rustc}：{e}（服务器未安装 Rust 工具链？）")})).await;
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return;
+            }
+            Ok(Ok(out)) => {
+                if !out.stdout.is_empty() {
+                    let _ = send(&tx, json!({"type": "stdout", "text": String::from_utf8_lossy(&out.stdout)})).await;
+                }
+                if !out.stderr.is_empty() {
+                    let _ = send(&tx, json!({"type": "stderr", "text": String::from_utf8_lossy(&out.stderr)})).await;
+                }
+                if !out.status.success() {
+                    let _ = send(&tx, json!({"type": "exit", "code": out.status.code(), "duration_ms": start.elapsed().as_millis() as u64, "timed_out": false})).await;
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    return;
+                }
+            }
+        }
+    }
     let mut cmd = match sandbox {
         Sandbox::Docker => {
             let name = format!("{}", job.id);
             let mut c = Command::new("docker");
             c.args([
-                "run", "--rm", "--name", &name, "--network", "none", "--memory", "256m", "--cpus", "0.5", "--pids-limit", "64",
-                "--read-only", "--tmpfs", "/tmp:rw,size=64m", "--user", "65534:65534", "-i", "-v",
+                "run", "--rm", "--name", &name, "--network", "none", "--memory", "512m", "--cpus", "0.5", "--pids-limit", "64",
+                "--read-only", "--tmpfs", "/tmp:rw,size=128m", "--user", "65534:65534", "-i", "-v",
             ]);
             let vol = format!("{}:/work:ro", dir.display());
-            c.arg(vol).args(["-w", "/work", job.lang.docker_image(), job.lang.local_program(), &format!("/work/{}", job.lang.file())]);
+            c.arg(vol).args(["-w", "/work", job.lang.docker_image()]);
+            match job.lang {
+                Lang::Rust => {
+                    c.args(["sh", "-c", "rustc --edition=2021 -O /work/main.rs -o /tmp/main && /tmp/main"]);
+                }
+                _ => {
+                    c.args([job.lang.local_program(), &format!("/work/{}", job.lang.file())]);
+                }
+            }
             c
         }
         Sandbox::Local => {
-            let mut c = Command::new(job.lang.local_program());
-            c.arg(&file).current_dir(&dir);
+            let mut c = if job.lang == Lang::Rust {
+                Command::new(dir.join("main"))
+            } else {
+                let mut c = Command::new(job.lang.local_program());
+                c.arg(&file);
+                c
+            };
+            c.current_dir(&dir);
             #[cfg(unix)]
             c.process_group(0);
             c
@@ -354,6 +411,8 @@ mod tests {
         assert_eq!(Lang::parse("Python"), Some(Lang::Python));
         assert_eq!(Lang::parse("js"), Some(Lang::Node));
         assert_eq!(Lang::parse("sh"), Some(Lang::Bash));
+        assert_eq!(Lang::parse("rs"), Some(Lang::Rust));
+        assert_eq!(Lang::parse("rust"), Some(Lang::Rust));
         assert_eq!(Lang::parse("ruby"), None);
         assert_eq!(Lang::Python.file(), "main.py");
     }

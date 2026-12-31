@@ -4713,7 +4713,7 @@ fn set_page_runner(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesA
             None,
             vec![set_row(
                 "使用方式",
-                Some("把光标放进代码块（python / bash / node），点代码块标题栏的「▶ 运行」或工具栏 更多 › 运行代码块；结果流式显示在文档左下角，可停止、关闭或「插入结果」。只发送代码块文本给 Runner；AI 生成的代码不会自动运行。".to_string()),
+                Some("把光标放进代码块（python / bash / node / rust），点代码块标题栏的「▶ 运行」或工具栏 更多 › 运行代码块；结果流式显示在文档左下角，可停止、关闭或「插入结果」。只发送代码块文本给 Runner；AI 生成的代码不会自动运行。".to_string()),
                 div(),
             )],
         ))
