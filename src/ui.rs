@@ -3962,7 +3962,7 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
         .child(div().flex_none().size(px(6.)).rounded_full().bg(c(dot)))
         .child(div().flex_none().ui(13.0, 600.0).text_color(c(INK)).child(format!("运行 {}", if run.lang.is_empty() { "代码" } else { run.lang.as_str() })))
         .child(div().flex_none().ui(12.0, 400.0).text_color(c(0x6E6E73)).child(status))
-        .child(div().flex_1().min_w(px(0.)) .ui(11.5, 400.0).text_color(c(0x8E8E93)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(run.message.clone()));
+        .child(div().flex_1().min_w(px(0.)).ui(11.5, 400.0).text_color(c(0x8E8E93)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(if run.failed() { String::new() } else { run.message.clone() }));
     if run.status == RunStatus::Running {
         head = head.child(
             div()
