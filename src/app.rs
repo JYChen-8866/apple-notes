@@ -15,7 +15,7 @@ use crate::data::{self, FolderId, Note};
 use crate::store::{Fingerprint, Library, Store, TrashEntry};
 use crate::ui;
 
-actions!(apple_notes, [ToggleAi, QuickCapture]);
+actions!(apple_notes, [ToggleAi, QuickCapture, QuickSaveCapture]);
 
 /// Autosave debounce after the last editor change.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -416,7 +416,7 @@ pub struct NewLibDlg {
 
 /// 速记: a small input-only popup (⌘⇧N); Enter saves the text as a note in 快速备忘录.
 pub struct QuickCaptureDlg {
-    pub input: Entity<InputState>,
+    pub editor: Entity<leaf_editor::EditorState>,
     _sub: Subscription,
 }
 
@@ -454,6 +454,9 @@ pub struct NotesApp {
     pub tag: TagFilter,
     pub query: String,
     pub selected: Option<String>,
+    /// Multi-selection in the note list (Shift+click range / ⌘/Ctrl+click toggle / Shift+↑↓);
+    /// `selected` stays the anchor / opened note.
+    pub multi_selected: Vec<String>,
     pub sidebar: bool,
     /// 窄窗口下搜索收成圆钮后，点开它临时展开输入框。
     pub search_open: bool,
@@ -692,7 +695,8 @@ impl NotesApp {
             hidden_builtins,
             tag: TagFilter::default(),
             query: String::new(),
-            selected,
+            selected: selected.clone(),
+            multi_selected: selected.into_iter().collect(),
             sidebar: true,
             search_open: false,
             menu: None,
@@ -1818,12 +1822,85 @@ impl NotesApp {
     }
 
     pub fn select_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.as_deref() == Some(id) {
+        self.select_note_mod(id, false, false, window, cx);
+    }
+
+    /// Whether a note card shows as selected (multi-selection includes the anchor `selected`).
+    pub fn note_is_selected(&self, id: &str) -> bool {
+        self.multi_selected.iter().any(|x| x == id) || self.selected.as_deref() == Some(id)
+    }
+
+    /// Click on a note card: plain = single select + open; ⌘/Ctrl = toggle in the selection;
+    /// Shift = select the range from the anchor (`selected`) to this card.
+    pub fn select_note_mod(&mut self, id: &str, shift: bool, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.view_notes().into_iter().map(|n| n.id.clone()).collect();
+        if shift {
+            if let (Some(anchor), Some(ai), Some(ci)) = (self.selected.clone(), ids.iter().position(|x| x == self.selected.as_ref().unwrap_or(&String::new())), ids.iter().position(|x| x == id)) {
+                let (lo, hi) = if ai <= ci { (ai, ci) } else { (ci, ai) };
+                self.multi_selected = ids[lo..=hi].to_vec();
+                if !self.multi_selected.contains(&anchor) {
+                    self.multi_selected.push(anchor);
+                }
+                self.menu = None;
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if toggle {
+            if let Some(pos) = self.multi_selected.iter().position(|x| x == id) {
+                self.multi_selected.remove(pos);
+                if self.selected.as_deref() == Some(id) {
+                    self.selected = self.multi_selected.last().cloned();
+                }
+            } else {
+                if self.multi_selected.is_empty() {
+                    if let Some(s) = &self.selected {
+                        self.multi_selected.push(s.clone());
+                    }
+                }
+                self.multi_selected.push(id.to_string());
+            }
+            self.menu = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
             return;
         }
+        let same = self.selected.as_deref() == Some(id);
         self.selected = Some(id.to_string());
+        self.multi_selected = vec![id.to_string()];
         self.menu = None;
-        self.list_scroll.set_offset(point(px(0.), px(0.)));
+        if !same {
+            self.list_scroll.set_offset(point(px(0.), px(0.)));
+            self.open_editor(window, cx);
+        }
+        // The list takes keyboard focus so ↑/↓ navigate it; clicking the editor returns focus there.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// ↑/↓ in the note list (root focused): move the selection; Shift extends the range.
+    pub fn move_note_selection(&mut self, delta: i32, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.view_notes().into_iter().map(|n| n.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let cur = self.selected.as_deref().and_then(|s| ids.iter().position(|x| x == s)).unwrap_or(0);
+        let next = (cur as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        if extend {
+            let ai = self.selected.as_deref().and_then(|s| ids.iter().position(|x| x == s)).unwrap_or(cur);
+            let (lo, hi) = if ai <= next { (ai, next) } else { (next, ai) };
+            self.multi_selected = ids[lo..=hi].to_vec();
+            cx.notify();
+            return;
+        }
+        let id = ids[next].clone();
+        if self.selected.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.selected = Some(id);
+        self.multi_selected = vec![self.selected.clone().unwrap()];
+        self.menu = None;
         self.open_editor(window, cx);
         cx.notify();
     }
@@ -2513,11 +2590,12 @@ impl NotesApp {
 
     /* ─────────────────────────── 速记 (quick capture) ─────────────────────────── */
 
-    /// ⌘⇧N: a small input-only popup. Enter saves the text as a note in 快速备忘录; Esc cancels.
+    /// ⌥Space: 速记 — a small leaf-editor popup. 保存 (⌘↩) writes the document into 快速备忘录;
+    /// 取消 / Esc closes without saving.
     pub fn open_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(qc) = &self.quick_capture {
-            let h = qc.input.read(cx).focus_handle(cx);
-            window.focus(&h, cx);
+            let f = qc.editor.read(cx).focus().clone();
+            window.focus(&f, cx);
             cx.notify();
             return;
         }
@@ -2527,17 +2605,20 @@ impl NotesApp {
         self.note_menu = None;
         self.lib_menu = None;
         self.popover = None;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入速记内容…"));
-        let sub = cx.subscribe_in(&input, window, |this: &mut NotesApp, input, ev: &InputEvent, window, cx| match ev {
-            InputEvent::PressEnter { .. } => this.save_quick_capture(window, cx),
-            InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
-                let _ = input;
-                cx.notify();
-            }
-            _ => {}
+        let now = chrono::Local::now();
+        let modified = now.timestamp().max(0) as u64;
+        let editor = cx.new(|cx| {
+            let mut ed = leaf_editor::EditorState::from_markdown("", "未命名文档", modified, leaf_editor::PageWidth::Full, window, cx);
+            ed.markdown = true;
+            ed.core.markdown = true;
+            ed
         });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        self.quick_capture = Some(QuickCaptureDlg { input, _sub: sub });
+        let sub = cx.subscribe_in(&editor, window, |_this: &mut NotesApp, _ed, _ev: &leaf_editor::EditorEvent, _w, cx| {
+            cx.notify();
+        });
+        let f = editor.read(cx).focus().clone();
+        window.focus(&f, cx);
+        self.quick_capture = Some(QuickCaptureDlg { editor, _sub: sub });
         cx.notify();
     }
 
@@ -2547,23 +2628,30 @@ impl NotesApp {
         cx.notify();
     }
 
-    /// Enter in 速记: write the text as a new note in 快速备忘录 (first line = title, rest = body),
-    /// then open it in 快速备忘录.
+    /// 保存 in 速记: write the leaf-editor document as a new note in 快速备忘录. The title is the
+    /// capture time: `2026/12/31 14:39`, plus ` - <未命名文档改成的标题>` when the user renamed it.
     pub fn save_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(qc) = &self.quick_capture else { return };
-        let raw = qc.input.read(cx).value().trim().to_string();
-        if raw.is_empty() {
+        let (md, raw_title) = {
+            let ed = qc.editor.read(cx);
+            (ed.markdown(), ed.document().title.text.trim().to_string())
+        };
+        let body = md.trim_end().to_string();
+        let custom_title = !raw_title.is_empty() && raw_title != "未命名文档";
+        if body.trim().is_empty() && !custom_title {
             self.close_quick_capture(window, cx);
             return;
         }
         self.flush_save(cx);
-        let mut lines = raw.lines();
-        let first = lines.next().unwrap_or("").trim().trim_start_matches('#').trim().to_string();
-        let rest = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-        let title = if first.is_empty() { "速记".to_string() } else { first.chars().take(40).collect::<String>() };
         let now = chrono::Local::now();
         let date = format!("{}/{}/{}", now.format("%Y"), now.format("%-m"), now.format("%-d"));
         let time = now.format("%H:%M").to_string();
+        let stamp = format!("{date} {time}");
+        let title = if custom_title {
+            format!("{stamp} - {}", raw_title.chars().take(40).collect::<String>())
+        } else {
+            stamp
+        };
         let dir = "快速备忘录";
         let stem = self.store.unique_stem(dir, &title);
         let yaml = data::compose_yaml(&date, &time, &[]);
@@ -2574,7 +2662,7 @@ impl NotesApp {
             tags: Vec::new(),
             date,
             time,
-            body: rest,
+            body,
             yaml,
             dirty: true,
             mtime: now.timestamp().max(0) as u64,
@@ -2588,7 +2676,6 @@ impl NotesApp {
         self.notes.push(note);
         self.fp = self.store.fingerprint();
         self.quick_capture = None;
-        // show it in 快速备忘录
         self.folder = FolderId::Quick;
         self.selected_extra = None;
         self.lib_folder = None;
@@ -2596,13 +2683,10 @@ impl NotesApp {
         self.query.clear();
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.selected = Some(id);
+        self.multi_selected = self.selected.iter().cloned().collect();
         self.editor_note = None;
         self.list_scroll.set_offset(point(px(0.), px(0.)));
         self.open_editor(window, cx);
-        if let Some(ed) = &self.editor {
-            let f = ed.read(cx).focus().clone();
-            window.focus(&f, cx);
-        }
         cx.notify();
     }
 

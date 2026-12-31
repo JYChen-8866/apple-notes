@@ -64,9 +64,26 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::FindInDoc, window, cx| this.find_in_doc(false, window, cx)))
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::ReplaceInDoc, window, cx| this.find_in_doc(true, window, cx)))
         .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::ToggleAi, window, cx| this.toggle_ai(window, cx)))
-        .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::QuickCapture, window, cx| this.open_quick_capture(window, cx)))
+
         .on_key_down(cx.listener(|this: &mut NotesApp, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key == "escape" && this.escape_top(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if (ev.keystroke.key == "up" || ev.keystroke.key == "down")
+                && this.focus.is_focused(window)
+                && !this.settings_open
+                && !this.trash_open
+                && !this.ai_open
+                && this.quick_capture.is_none()
+                && this.menu.is_none()
+                && this.popover.is_none()
+                && this.ctx_menu.is_none()
+                && this.note_menu.is_none()
+                && this.lib_menu.is_none()
+            {
+                let delta = if ev.keystroke.key == "up" { -1 } else { 1 };
+                this.move_note_selection(delta, ev.keystroke.modifiers.shift, window, cx);
                 cx.stop_propagation();
             }
         }));
@@ -273,10 +290,6 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         root = root.child(search_dialog_layer(this, dlg, window, cx));
     }
 
-    // 速记 (⌘⇧N): input-only popup; Enter saves into 快速备忘录.
-    if let Some(dlg) = &this.quick_capture {
-        root = root.child(quick_capture_layer(this, dlg, window, cx));
-    }
 
     root
 }
@@ -3133,7 +3146,7 @@ fn list_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) 
             .absolute()
             .left(px(title_left))
             .right(px(if this.sidebar { 52. } else { 10. }))
-            .top(px(19. - 10.))
+            .top(px(7.))
             .h(px(20.))
             .flex()
             .items_center()
@@ -3143,9 +3156,9 @@ fn list_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) 
     head = head.child(
         div()
             .absolute()
-            .left(px(if this.sidebar { 19. } else { 154. }))
-            .top(px(34. - 10.))
-            .h(px(20.))
+            .left(px(title_left))
+            .top(px(27.))
+            .h(px(18.))
             .flex()
             .items_center()
             .child(div().ui(11.3, 400.0).text_color(c(SECOND)).mt(px(0.5)).child(sub)),
@@ -3448,7 +3461,7 @@ fn group_section(
         g = g.child(mh.border_b_1().border_color(c(LINE)));
     }
     for (ni, (n, th)) in notes.into_iter().enumerate() {
-        let is_selected = this.selected.as_deref() == Some(n.id.as_str());
+        let is_selected = this.note_is_selected(&n.id);
         let mt = row_mt(first, last, ni);
         let row = if is_selected {
             selected_card(n, mt, th, (list_w - 21.0).max(0.), cx)
@@ -3714,7 +3727,10 @@ fn note_row(n: &Note, mt: f32, thumb: Option<PathBuf>, cx: &mut Context<NotesApp
                 }
             }),
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_note(&id, window, cx)));
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            let m = ev.modifiers();
+            this.select_note_mod(&id, m.shift, m.control || m.platform, window, cx);
+        }));
     // every row has the selected card's 68px box: content starts 7px down (same rhythm as the
     // card with its thumbnail)
     row = row.pt(px(7.));
@@ -5366,14 +5382,13 @@ fn ai_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp>) -
 }
 
 
-/// 速记 popup (⌘⇧N): a centred input-only card over a light scrim. Enter saves the text as a
-/// note in 快速备忘录, Esc / clicking outside closes it.
+/// 速记 (⌥Space): a small leaf-editor window over a scrim — title + Markdown body with the
+/// editor's slash menu, like Quiet.md's quick capture. 保存 (⌘↩) writes it into 快速备忘录.
 fn quick_capture_layer(this: &NotesApp, dlg: &crate::app::QuickCaptureDlg, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
     let (vw, vh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
-    let (dw, dh) = (540.0_f32, 112.0_f32);
+    let (dw, dh) = ((vw - 80.0).min(660.0).max(360.0), (vh - 80.0).min(520.0).max(280.0));
     let left = ((vw - dw) / 2.0).max(0.0);
-    let top = ((vh - dh) * 0.32).max(24.0);
-    let focused = input_focused(&dlg.input, window, cx);
+    let top = ((vh - dh) / 2.0).max(0.0);
     div()
         .id("quick-capture-layer")
         .absolute()
@@ -5387,7 +5402,7 @@ fn quick_capture_layer(this: &NotesApp, dlg: &crate::app::QuickCaptureDlg, windo
                 .left(px(0.))
                 .top(px(0.))
                 .size_full()
-                .bg(ca(0x000000, 0.18))
+                .bg(ca(0x000000, 0.24))
                 .occlude()
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_quick_capture(window, cx))),
         )
@@ -5404,65 +5419,85 @@ fn quick_capture_layer(this: &NotesApp, dlg: &crate::app::QuickCaptureDlg, windo
                 .border_1()
                 .border_color(c(0xE2E2E4))
                 .shadow(vec![
-                    BoxShadow { color: ca(0x000000, 0.20), offset: point(px(0.), px(14.)), blur_radius: px(44.), spread_radius: px(0.), inset: false },
+                    BoxShadow { color: ca(0x000000, 0.22), offset: point(px(0.), px(16.)), blur_radius: px(48.), spread_radius: px(0.), inset: false },
                     BoxShadow { color: ca(0x000000, 0.10), offset: point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.), inset: false },
                 ])
                 .occlude()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .on_mouse_down(MouseButton::Left, cx_stop())
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if ev.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.close_quick_capture(window, cx);
-                    }
-                }))
-                .child(div().absolute().left(px(22.)).top(px(18.)).ui(13.0, 700.0).text_color(c(INK)).child("速记"))
                 .child(
                     div()
-                        .absolute()
-                        .left(px(20.))
-                        .top(px(44.))
-                        .w(px(dw - 40.))
-                        .h(px(36.))
-                        .rounded(px(10.))
-                        .bg(rgb(0xffffff))
-                        .when(focused, |d| d.border_4().border_color(c(0xF3C670)))
-                        .when(!focused, |d| d.border_1().border_color(c(0xE4E4E6)))
+                        .flex_none()
+                        .h(px(40.))
+                        .px(px(12.))
                         .flex()
                         .items_center()
-                        .px(px(8.))
+                        .gap(px(8.))
+                        .border_b_1()
+                        .border_color(c(0xECECEE))
+                        .child(div().flex_1().min_w(px(0.)).ui(12.5, 600.0).text_color(c(0x6E6E73)).child("速记 · 保存到快速备忘录"))
                         .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                Input::new(&dlg.input)
-                                    .id("quick-capture-input")
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .h(px(26.))
-                                    .w_full()
-                                    .px(px(0.))
-                                    .text_size(px(14.0))
-                                    .text_color(c(INK)),
-                            ),
+                            div()
+                                .id("quick-capture-cancel")
+                                .flex_none()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .bg(c(0xE7E7E7))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(0xDDDDDD)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_quick_capture(window, cx)))
+                                .child(div().ui(12.5, 500.0).text_color(c(INK)).child("取消")),
+                        )
+                        .child(
+                            div()
+                                .id("quick-capture-save")
+                                .flex_none()
+                                .h(px(26.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .bg(c(0xFAAB1F))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_quick_capture(window, cx)))
+                                .child(div().ui(12.5, 600.0).text_color(rgb(0xffffff)).child("保存")),
                         ),
                 )
-                .child(div().absolute().left(px(22.)).top(px(86.)).ui(11.5, 400.0).text_color(c(0x8E8E93)).child("Enter 保存到快速备忘录 · Esc 取消"))
-                .child({
-                    let can = !dlg.input.read(cx).value().trim().is_empty();
+                .child(
                     div()
-                        .id("quick-capture-save")
-                        .absolute()
-                        .right(px(20.))
-                        .top(px(80.))
-                        .h(px(22.))
-                        .px(px(10.))
-                        .rounded(px(7.))
-                        .bg(c(if can { 0xFAAB1F } else { 0xE7E7E7 }))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .when(can, |d| d.hover(|s| s.opacity(0.85)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_quick_capture(window, cx)))
-                        .child(div().ui(12.0, 600.0).text_color(if can { rgb(0xffffff) } else { rgb(0x8E8E93) }).child("保存"))
-                }),
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .right(px(0.))
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .overflow_hidden()
+                                .child(
+                                    leaf_editor::Editor::new(&dlg.editor)
+                                        .title(true)
+                                        .outline(false)
+                                        .doc_face(false)
+                                        .handles(true)
+                                        .refs(false)
+                                        .scrollbars(true)
+                                        .toolbar(false)
+                                        .slash_menu(true)
+                                        .context_menu(true)
+                                        .lightbox(true),
+                                ),
+                        ),
+                ),
         )
         .into_any_element()
 }

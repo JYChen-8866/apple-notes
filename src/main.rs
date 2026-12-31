@@ -11,6 +11,7 @@ mod app;
 mod ai;
 mod data;
 mod icons;
+mod quick_note;
 mod runner;
 mod share;
 mod store;
@@ -70,7 +71,6 @@ fn main() {
             KeyBinding::new("cmd-f", leaf_editor::shell::FindInDoc, None),
             KeyBinding::new("cmd-shift-h", leaf_editor::shell::ReplaceInDoc, None),
             KeyBinding::new("cmd-shift-a", app::ToggleAi, None),
-            KeyBinding::new("cmd-shift-n", app::QuickCapture, None),
         ]);
         // The shortcut registry behind 设置 › 快捷键 (records the bound keys; nothing to record).
         leaf_editor::shortcuts::init(cx);
@@ -90,6 +90,8 @@ fn main() {
         // leaf's stock feishu theme with only the code-block border / ring tokens overridden in
         // amber; typography, sizes and block margins stay exactly as leaf-editor ships them.
         leaf_editor::set_theme_css("apple-notes", app::THEME_CSS);
+        // 速记: ⌥Space global hotkey (macOS) + ⌘⇧N inside the app → a small leaf-editor window.
+        quick_note::install(cx);
 
         let bounds = Bounds::centered(None, size(px(1161.), px(662.)), cx);
         let options = WindowOptions {

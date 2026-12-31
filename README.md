@@ -181,7 +181,8 @@ Executing a note's fenced code block on a remote, sandboxed runner:
 
 ## 速记 (quick capture)
 
-Press `⌘⇧N` anywhere in the app: a small input-only popup appears over a light scrim (title 速记, one focused field, `Enter 保存到快速备忘录 · Esc 取消`, 保存 button). `Enter` (or 保存) turns the text into a new note in `快速备忘录/` — the first line becomes the title (file name), the remaining lines the body — then opens it in 快速备忘录 with the sidebar counts updated. `Esc`, clicking the scrim or the × cancels. The editor gets keyboard focus at launch so shortcuts work immediately. (`⌘⇧N` is an in-app shortcut; a system-wide global hotkey would need a separate macOS Carbon/NSEvent registration.)
+Like Quiet.md's 快速笔记: a separate small leaf-editor window (640 × 780, `src/quick_note.rs`) — title + Markdown body with the full editor (slash menu, toolbar, block handles), not a plain input. Open it with the global `⌥Space` hotkey (macOS Carbon `RegisterEventHotKey`, works even when the app is in the background) or `⌘⇧N` inside the app. The title starts as the capture time `2026/12/31 14:39`; if you rename it to e.g. `其他标题` the note is saved as `2026/12/31 14:39 - 其他标题`. The document is written into `快速备忘录/` on the first edit (nothing is created if you close it blank), and the main window picks it up through its disk poll.
+
 
 ## Storage (Quiet.md's library model)
 
