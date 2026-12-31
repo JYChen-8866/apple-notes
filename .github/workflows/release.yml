@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & package (macOS arm64)
+        run: ./packaging/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/AppleNotes-macOS-arm64.zip
+            dist/AppleNotes-macOS-arm64.dmg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --release
+      - name: Package (Windows x64)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/AppleNotes-Windows-x64 | Out-Null
+          Copy-Item target/release/apple-notes.exe dist/AppleNotes-Windows-x64/apple-notes.exe
+          @"
+          Apple Notes (备忘录) — Windows x64
+          Run apple-notes.exe. Notes are plain .md files; the default library is under Documents/Apple Notes 原型库.
+          AI 助手 config lives in <library>/.conf/ai.json (provider / base_url / model / api_key).
+          "@ | Set-Content -Encoding UTF8 dist/AppleNotes-Windows-x64/README.txt
+          Compress-Archive -Path dist/AppleNotes-Windows-x64 -DestinationPath dist/AppleNotes-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/AppleNotes-Windows-x64.zip
+
+  release:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: artifacts
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Apple Notes 原型 ${{ inputs.tag }}
+          body: |
+            ## Apple Notes 原型 ${{ inputs.tag }}
+
+            基于 gpui-kit + leaf-editor 的 Apple Notes 风格 Markdown 备忘录应用（macOS / iOS 源码）。
+
+            ### 下载
+            - **macOS (Apple Silicon)**：`AppleNotes-macOS-arm64.dmg` 或 `AppleNotes-macOS-arm64.zip`（解压后打开 `AppleNotes.app`；未公证，首次打开请右键 → 打开，或在「系统设置 › 隐私与安全性」里允许）。
+            - **Windows x64**：`AppleNotes-Windows-x64.zip`，解压后运行 `apple-notes.exe`。
+            - iOS 版需从源码用 `ios/run-sim.sh` 构建。
+
+            ### 功能
+            - 三栏备忘录界面：快速备忘录、iCloud / QQ / 自建文档库、智能文件夹、标签、置顶、搜索。
+            - 纯 Markdown 文件存储，文档库目录即文件夹；支持 iCloud 云盘同步。
+            - 应用级设置收在隐藏的 `.conf/`（settings / layout / libraries / ai）。
+            - AI 助手（V2 纯 Rust harness）：工具栏 intelegence 图标弹出快捷菜单（校对 / 改写 / 友好 / 正式 / 简洁 / 摘要 / 要点 / 列表 / 表格 / 创作…），Anthropic / OpenAI 兼容流式接口，笔记工具调用，写入前审批，⌘Z 一步撤销。
+            - 分享：系统分享面板分享当前笔记 `.md` 或整个文档库文件夹（macOS NSSharingServicePicker），支持访达中显示。
+            - 最近删除（区分文件 / 文件夹）、宽度可拖拽的第二栏、设置页（外观 / 编辑 / 文档库 / AI 助手 / 快捷键 / 关于）。
+          files: |
+            artifacts/AppleNotes-macOS-arm64.zip
+            artifacts/AppleNotes-macOS-arm64.dmg
+            artifacts/AppleNotes-Windows-x64.zip
+          fail_on_unmatched_files: true

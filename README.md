@@ -2,6 +2,12 @@
 
 一个独立的 Apple 备忘录风格应用（Rust + GPUI / gpui-kit），纯 Markdown 文档库，内嵌 **leaf-editor** 作为编辑器。
 
+## 打包与发布 (Release)
+
+- **macOS (Apple Silicon)**: `packaging/package-macos.sh` — `cargo build --release`, 生成 `dist/AppleNotes.app`（`packaging/macos/Info.plist` + 由 `assets/qnote.png` 渲染的 `.icns`），ad-hoc 签名，输出 `dist/AppleNotes-macOS-arm64.zip` 与 `.dmg`。
+- **Windows x64**: `packaging/package-windows.sh` — 在 macOS 上用 `cargo xwin`（`rustup target add x86_64-pc-windows-msvc` + `cargo install cargo-xwin`）交叉编译 MSVC 版，输出 `dist/AppleNotes-Windows-x64.zip`（含 `apple-notes.exe` 与说明）。
+- 两个平台的包都挂在 GitHub Releases；`dist/` 不提交到仓库。
+
 ## 目录结构
 
 根目录就是应用本身（package / binary `apple-notes`，`src/` 在根下），依赖的编辑器组件库放在 `crates/`，补丁依赖放在 `vendor/`：

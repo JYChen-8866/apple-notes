@@ -1,0 +1,26 @@
+#!/bin/sh
+# Minimal stand-in for llvm-rc when cross-compiling on macOS without LLVM installed:
+# gpui's Windows build only embeds a manifest resource. This answers embed-resource's probe
+# and writes an empty COFF archive at the /fo path so lld-link succeeds (no manifest embedded).
+for a in "$@"; do
+  if [ "$a" = "-V" ] || [ "$a" = "/?" ]; then
+    echo "OVERVIEW: LLVM Resource Converter"
+    echo "  /no-preprocess"
+    exit 0
+  fi
+done
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    /fo) out="$2"; shift 2;;
+    /C) shift 2;;
+    *) shift;;
+  esac
+done
+ar=$(command -v llvm-ar || true)
+if [ -z "$ar" ]; then
+  ar=$(find "$HOME/.rustup/toolchains" -path "*/lib/rustlib/*/bin/llvm-ar" 2>/dev/null | head -1)
+fi
+rm -f "$out"
+[ -n "$ar" ] && "$ar" rcs "$out" 2>/dev/null
+exit 0
