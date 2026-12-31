@@ -3956,6 +3956,7 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
     };
     let mono = Font { family: "Menlo".into(), ..ui_font(400.0) };
     let mut head = div()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(7.))
@@ -4022,17 +4023,18 @@ fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> Any
             div()
                 .id("run-close")
                 .flex_none()
-                .size(px(22.))
+                .size(px(26.))
                 .rounded_full()
+                .bg(pill_bg())
+                .border_1()
+                .border_color(c(0xB4B4B4))
                 .flex()
                 .items_center()
                 .justify_center()
-                .ui(15.0, 400.0)
-                .text_color(c(0x6E6E73))
                 .cursor_pointer()
-                .hover(|s| s.bg(c(0xF0F0F2)))
+                .hover(|s| s.opacity(0.85))
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.close_run(cx)))
-                .child("×"),
+                .child(icon_svg_t(icons::X, 13., 13., c(0x1D1D1D))),
         );
     }
     let mut body = div()
@@ -4877,17 +4879,18 @@ fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
             div()
                 .id("ai-close")
                 .flex_none()
-                .size(px(22.))
+                .size(px(26.))
                 .rounded_full()
+                .bg(pill_bg())
+                .border_1()
+                .border_color(c(0xB4B4B4))
                 .flex()
                 .items_center()
                 .justify_center()
-                .ui(16.0, 400.0)
-                .text_color(c(0x6E6E73))
                 .cursor_pointer()
-                .hover(|s| s.bg(c(0xF0F0F2)))
+                .hover(|s| s.opacity(0.85))
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.close_ai(cx)))
-                .child("×"),
+                .child(icon_svg_t(icons::X, 13., 13., c(0x1D1D1D))),
         );
 
     // conversation

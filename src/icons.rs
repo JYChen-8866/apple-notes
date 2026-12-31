@@ -68,3 +68,5 @@ pub const AI_ROWS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18"
 pub const AI_PEN: &str = include_str!("../crates/leaf-ui/assets/icons/pen-line.svg");
 
 pub const SET_CODE: &str = include_str!("../crates/leaf-ui/assets/icons/code.svg");
+
+pub const X: &str = include_str!("../crates/leaf-ui/assets/icons/x.svg");
