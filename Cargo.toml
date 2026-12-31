@@ -23,7 +23,7 @@ members = [
 exclude = ["vendor/gpui_platform_apple", "vendor/pele-rs"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 publish = false
 

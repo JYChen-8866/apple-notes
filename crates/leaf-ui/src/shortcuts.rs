@@ -46,7 +46,7 @@ pub fn init(cx: &mut App) {
     let again = cx.has_global::<Shortcuts>();
     let base = match cx.try_global::<Shortcuts>() { Some(s) => s.base.clone(), None => cx.key_bindings().borrow().bindings().cloned().collect::<Vec<_>>() };
     #[cfg(not(target_os = "macos"))]
-    let base = if mac() || again { base } else { for_pc(base) };
+    let base = if mac() || again { base } else { for_pc(cx, base) };
     let mut custom = crate::fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     // Older builds' 快速新建笔记 switch, left off: its key cleared instead, once.
     let mut p = crate::prefs::prefs();
@@ -89,12 +89,12 @@ thread_local! {
 /// The bound keys as a PC has them: Quiet's, written for the Mac, mapped (`pc_binding`); those bound
 /// for the platform already as they are (`bound_for_the_platform`).
 #[cfg(any(test, not(target_os = "macos")))]
-pub fn for_pc(base: Vec<KeyBinding>) -> Vec<KeyBinding> {
-    base.into_iter().filter_map(|b| if NATIVE.with(|n| n.borrow().contains(&ident(&b))) { Some(b) } else { pc_binding(b) }).collect()
+pub fn for_pc(cx: &App, base: Vec<KeyBinding>) -> Vec<KeyBinding> {
+    base.into_iter().filter_map(|b| if NATIVE.with(|n| n.borrow().contains(&ident(&b))) { Some(b) } else { pc_binding(cx, b) }).collect()
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
-fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
+fn pc_binding(cx: &App, binding: KeyBinding) -> Option<KeyBinding> {
     // Vim's Ctrl keys (and its Ctrl+[ Esc) are Vim's on every platform; 我的配色's are the editor's, moved below.
     if !binding.action().name().contains("::ApplyColorPreset") && binding.predicate().is_some_and(|p| p.to_string().contains("EditorVim")) && !binding.keystrokes().iter().any(|k| k.modifiers().platform) { return Some(binding) }
     let keys = binding.keystrokes().iter().map(|k| unparse(k).replace("win-", "cmd-").replace("super-", "cmd-")).collect::<Vec<_>>().join(" ");
@@ -106,19 +106,19 @@ fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
     // Windows reads Ctrl+Alt as AltGr, which types a letter on many layouts (#290).
     // 后退 / 前进 also take Alt+← / Alt+→ there, as in browsers and Explorer, and 上层文件夹 Alt+↑:
     // kept as written (Alt with an arrow is otherwise Ctrl, the word moves).
-    if binding.action().name().contains("nav_history::") && matches!(keys.as_str(), "alt-left" | "alt-right" | "alt-up") { return load(&keys, &binding); }
+    if binding.action().name().contains("nav_history::") && matches!(keys.as_str(), "alt-left" | "alt-right" | "alt-up") { return load(cx, &keys, &binding); }
     // The board's keys are Excalidraw's, whose Windows keys are its Mac ones with Ctrl for ⌘:
     // Ctrl+arrows add flowchart nodes, Ctrl+Shift+arrows align, Alt+arrows walk the nodes. The
     // editor's caret mapping below (⌘← as Home, ⌥← as Ctrl+←) left them dead on Windows.
-    if binding.action().name().starts_with("board::") { return load(&keys.replace("cmd-", "ctrl-"), &binding); }
+    if binding.action().name().starts_with("board::") { return load(cx, &keys.replace("cmd-", "ctrl-"), &binding); }
     // 我的配色's ⌃⌥ with a number: Alt+Shift there (Ctrl+Alt is AltGr, Ctrl+Shift+7 / 8 are lists).
-    if binding.action().name().contains("::ApplyColorPreset") && keys.starts_with("ctrl-alt-") { return load(&keys.replacen("ctrl-alt-", "alt-shift-", 1), &binding); }
+    if binding.action().name().contains("::ApplyColorPreset") && keys.starts_with("ctrl-alt-") { return load(cx, &keys.replacen("ctrl-alt-", "alt-shift-", 1), &binding); }
     // 复制格式 / 粘贴格式 (⌃⌘⇧C / V): Ctrl+Alt+Shift+C / V, as Ctrl+Shift+C / V are 行内代码 and 粘贴为纯文本 there
     let keys = if let Some(k) = keys.strip_prefix("cmd-ctrl-shift-").filter(|_| binding.action().name().ends_with("Format")) { format!("ctrl-alt-shift-{k}") }
         else if binding.action().name().ends_with("::InlineCode") { "ctrl-shift-c".to_string() } else if binding.action().name().ends_with("::CopyMarkdown") { "ctrl-shift-m".to_string() }
         // 复制路径 / 复制相对路径: Shift+Alt+C / R, VS Code's Windows Copy Path, not Ctrl+Alt (AltGr)
         else if binding.action().name().ends_with("::CopyPath") { "shift-alt-c".to_string() } else if binding.action().name().ends_with("::CopyRelativePath") { "shift-alt-r".to_string() } else { keys.split(' ').map(pc_key).collect::<Vec<String>>().join(" ") };
-    load(&keys, &binding)
+    load(cx, &keys, &binding)
 }
 
 /// A Mac stroke as a PC writes it: ⌘← Home, ⌥← Ctrl+← (a word), ⌘ Ctrl.
@@ -136,15 +136,24 @@ pub fn pc_key(key: &str) -> String {
 
 /// `keys` for `like`'s action and context, parsed as written: no keyboard
 /// layout mapping.
-fn load(keys: &str, like: &KeyBinding) -> Option<KeyBinding> {
-    // Official GPUI cannot build a binding without an App to parse keystrokes.
-    let _ = (keys, like);
-    None
+///
+/// Official GPUI can only build a binding with an [`App`] (to parse the
+/// keystroke and look up the keyboard mapper); without one the PC-mapped
+/// bindings were silently dropped, which left Windows with no editor keys
+/// at all (Enter, Backspace, Delete, Ctrl+C/V ...).
+fn load(cx: &App, keys: &str, like: &KeyBinding) -> Option<KeyBinding> {
+    KeyBinding::load(keys, like.action().boxed_clone(), like.predicate(), false, like.action_input(), cx).ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate_quick_switch, pc_binding, store, stored, unparse};
+    use super::{migrate_quick_switch, store, stored, unparse};
+    /// Test shim: the real `pc_binding` builds bindings through GPUI's `KeyBinding::load`, which
+    /// needs an `App`.
+    fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| super::pc_binding(cx, binding))
+    }
     use std::collections::BTreeMap;
     /// #408: 显示 / 隐藏 Quiet is a global key of one stroke with none by default; a key set is kept.
     #[test]
@@ -431,7 +440,7 @@ pub fn rebuild(cx: &mut App) {
     *CUSTOM.write().unwrap() = cx.global::<Shortcuts>().custom.clone();
     let s = cx.global::<Shortcuts>();
     let bindings: Vec<_> = s.base.iter().filter(|b| !s.custom.get(b.action().name()).is_some_and(|key| key.is_empty())).map(|b| {
-        s.custom.get(b.action().name()).and_then(|key| load(key, b)).unwrap_or_else(|| b.clone())
+        s.custom.get(b.action().name()).and_then(|key| load(cx, key, b)).unwrap_or_else(|| b.clone())
     }).collect();
     cx.clear_key_bindings(); cx.bind_keys(bindings);
 }
