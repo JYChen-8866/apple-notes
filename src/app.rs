@@ -398,6 +398,8 @@ pub struct NewFolderDlg {
     pub menu: Option<DlgMenu>,
     /// Set when opened by 编辑智能文件夹: the folder being re-defined.
     pub editing: Option<EditSmart>,
+    /// The library the new folder is created in: a library's `dir` key (`iCloud`, `TT`, …).
+    pub lib_key: String,
     _sub: Option<Subscription>,
     _row_subs: Vec<Subscription>,
 }
@@ -944,13 +946,14 @@ impl NotesApp {
     /// Real folders found in the library (beyond the built-in three) first, then the saved
     /// smart folders.
     fn load_extras(store: &Store) -> Vec<FolderEntry> {
-        let lib_memos: Vec<String> = store.load_libraries().iter().filter(|l| !l.is_icloud()).map(|l| l.memo_dir()).collect();
+        // Every real folder of every library (iCloud user folders, each other library's folders
+        // including its 备忘录) comes first, then iCloud's smart folders.
         let mut out: Vec<FolderEntry> = store
             .folders()
             .into_iter()
-            .filter(|d| !crate::store::BUILTIN_DIRS.contains(&d.as_str()) && !lib_memos.contains(d))
+            .filter(|d| !matches!(d.as_str(), crate::store::QUICK_DIR | "iCloud/备忘录"))
             .map(|dir| {
-                let name = dir.strip_prefix("iCloud/").unwrap_or(&dir).to_string();
+                let name = dir.rsplit('/').next().unwrap_or(&dir).to_string();
                 FolderEntry { name, filter: None, dir: Some(dir) }
             })
             .collect();
@@ -1100,6 +1103,11 @@ impl NotesApp {
     /* ─────────────────────────── 新建文件夹 dialog ─────────────────────────── */
 
     pub fn open_new_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_folder_dialog_in(crate::store::ICLOUD_DIR, window, cx);
+    }
+
+    /// 新建文件夹 for a given library: the folder is created inside `lib_key` (`iCloud`, `TT`, …).
+    pub fn open_new_folder_dialog_in(&mut self, lib_key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.new_folder.is_some() {
             return;
         }
@@ -1122,6 +1130,7 @@ impl NotesApp {
             rows: Vec::new(),
             menu: None,
             editing: None,
+            lib_key: lib_key.to_string(),
             _sub: Some(sub),
             _row_subs: Vec::new(),
         });
@@ -1341,8 +1350,8 @@ impl NotesApp {
             return;
         }
         let name = if raw.is_empty() { "新建文件夹".to_string() } else { raw };
-        if let Ok(dir) = self.store.create_folder(&name) {
-            let label = dir.strip_prefix("iCloud/").unwrap_or(&dir).to_string();
+        if let Ok(dir) = self.store.create_folder_in(&dlg.lib_key, &name) {
+            let label = dir.rsplit('/').next().unwrap_or(&dir).to_string();
             self.extra_folders.push(FolderEntry { name: label, filter: None, dir: Some(dir) });
             let i = self.extra_folders.len() - 1;
             self.set_extra_folder(i, window, cx);
@@ -1695,8 +1704,27 @@ impl NotesApp {
 
     /// 新建文件夹: closes the menu and opens the new-folder sheet.
     pub fn ctx_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The folder is created inside the library the right-clicked folder belongs to.
+        let key = match self.ctx_menu.as_ref().map(|m| m.target) {
+            Some(SidebarTarget::Extra(i)) => self
+                .extra_folders
+                .get(i)
+                .and_then(|e| e.dir.as_deref())
+                .and_then(|d| d.split_once('/'))
+                .map(|(k, _)| k.to_string())
+                .unwrap_or_else(|| crate::store::ICLOUD_DIR.to_string()),
+            _ => crate::store::ICLOUD_DIR.to_string(),
+        };
         self.ctx_menu = None;
-        self.open_new_folder_dialog(window, cx);
+        self.open_new_folder_dialog_in(&key, window, cx);
+    }
+
+    /// 新建文件夹 from a library heading's menu (the new folder goes inside that library).
+    pub fn new_folder_in_lib(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(lib) = self.libraries.get(idx) else { return };
+        let key = lib.dir.clone();
+        self.lib_menu = None;
+        self.open_new_folder_dialog_in(&key, window, cx);
     }
 
     /// 重新命名文件夹 (smart folders): the first item turns into a selected text field.
@@ -1765,27 +1793,25 @@ impl NotesApp {
         let Some(m) = self.ctx_menu.take() else { return };
         match m.target {
             SidebarTarget::Extra(i) if i < self.extra_folders.len() => {
-                // A real folder (a directory in the library) takes its notes with it: each note is
-                // moved to `.apple-notes/trash/`, then the directory is removed. A smart folder is
-                // only a saved query — deleting it never touches any document.
-                if !self.extra_folders[i].is_smart() {
-                    let dir = self.extra_folders[i].dir_path().to_string();
+                // A real folder (a directory in any library) takes its notes with it: the whole
+                // directory is moved to `trash/` (delete_folder_notes → trash_folder) and its
+                // origin recorded, so 恢复 in 回收站 puts it back into the same library. A smart
+                // folder is only a saved query — deleting it never touches any document.
+                let entry = self.extra_folders[i].clone();
+                let prev_sel = self.selected_extra.and_then(|s| self.extra_folders.get(s).cloned());
+                if !entry.is_smart() {
+                    let dir = entry.dir_path().to_string();
                     self.delete_folder_notes(&dir, cx);
-                    let _ = self.store.delete_folder(&dir);
                     self.fp = self.store.fingerprint();
                 }
-                self.extra_folders.remove(i);
+                self.extra_folders = Self::load_extras(&self.store);
                 self.save_smart_folders();
-                match self.selected_extra {
-                    Some(s) if s == i => {
-                        self.selected_extra = None;
-                        self.set_folder(FolderId::Memo, window, cx);
-                    }
-                    Some(s) if s > i => self.selected_extra = Some(s - 1),
-                    _ => {}
-                }
-                // The open note may have been one of the deleted folder's: pick the next one.
-                if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
+                self.selected_extra = prev_sel.as_ref().and_then(|p| self.extra_folders.iter().position(|e| e == p));
+                if prev_sel.as_ref() == Some(&entry) {
+                    self.selected_extra = None;
+                    let next = self.fallback_folder();
+                    self.set_folder(next, window, cx);
+                } else if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
                     let next = self.view_notes().first().map(|n| n.id.clone());
                     self.selected = next;
                     self.editor_note = None;
@@ -1907,6 +1933,7 @@ impl NotesApp {
             rows,
             menu: None,
             editing: Some(editing),
+            lib_key: crate::store::ICLOUD_DIR.to_string(),
             _sub: Some(sub),
             _row_subs: Vec::new(),
         });
@@ -2471,16 +2498,23 @@ impl NotesApp {
         }
         let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
         self.libraries.push(Library { id, name, dir: dir.clone(), path: Some(path.to_string_lossy().to_string()), builtin: false, hidden: false });
-        self.store.ensure_library_dirs(&dir);
+        // Save first: ensure_library_dirs resolves the library's real location through libraries.json.
         self.store.save_libraries(&self.libraries);
+        self.store.ensure_library_dirs(&dir);
         self.notes = self.store.scan();
         self.fp = self.store.fingerprint();
         self.extra_folders = Self::load_extras(&self.store);
-        self.set_lib_folder(format!("{dir}/备忘录"), window, cx);
+        let memo = format!("{dir}/备忘录");
+        if let Some(i) = self.extra_folders.iter().position(|e| e.dir.as_deref() == Some(memo.as_str())) {
+            self.set_extra_folder(i, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// 好 / Enter in 「新建文档库」: a directory `<root>/<name>/备忘录` (unique name, Quiet.md's
-    /// file-name rules), added after the last library and picked at once.
+    /// 好 / Enter in 「新建文档库」: a brand-new EMPTY library — `<root>/<name>/` holding only
+    /// `.conf/` and `assets/`, no default 备忘录 folder. Folders are added inside it with
+    /// 新建文件夹 (right-click the library heading or one of its folders).
     pub fn confirm_new_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dlg) = &self.new_lib else { return };
         let raw = dlg.input.read(cx).value().trim().to_string();
@@ -2492,17 +2526,19 @@ impl NotesApp {
             dir = data::numbered(&base, n);
             n += 1;
         }
-        let memo = self.store.root.join(&dir).join("备忘录");
-        if std::fs::create_dir_all(&memo).is_err() {
+        if std::fs::create_dir_all(self.store.root.join(&dir)).is_err() {
             return;
         }
-        self.store.ensure_library_dirs(&dir);
         let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
         self.libraries.push(Library { id, name, dir: dir.clone(), path: None, builtin: false, hidden: false });
         self.store.save_libraries(&self.libraries);
+        self.store.ensure_lib_conf_assets(&dir);
         self.new_lib = None;
-        self.lib_folder = None;
-        self.set_lib_folder(format!("{dir}/备忘录"), window, cx);
+        self.fp = self.store.fingerprint();
+        self.notes = self.store.scan();
+        self.extra_folders = Self::load_extras(&self.store);
+        let _ = window;
+        cx.notify();
     }
 
     /// 移出侧边栏: the library is kept on disk and in `libraries.json` as hidden.
@@ -2513,9 +2549,11 @@ impl NotesApp {
         let memo = lib.memo_dir();
         self.store.save_libraries(&self.libraries);
         self.lib_menu = None;
-        if self.lib_folder.as_deref().is_some_and(|d| d == memo || d.starts_with(&prefix)) {
+        let extra_here = self.selected_extra.and_then(|i| self.extra_folders.get(i)).and_then(|e| e.dir.as_deref()).is_some_and(|d| d.starts_with(&prefix));
+        if extra_here || self.lib_folder.as_deref().is_some_and(|d| d == memo || d.starts_with(&prefix)) {
             self.lib_folder = None;
-            self.set_folder(FolderId::Memo, window, cx);
+            self.selected_extra = None;
+            self.set_folder(self.fallback_folder(), window, cx);
         }
         cx.notify();
     }
@@ -2524,7 +2562,23 @@ impl NotesApp {
     pub fn restore_library(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(lib) = self.libraries.get_mut(idx) {
             lib.hidden = false;
+            let dir = lib.dir.clone();
+            let icloud = lib.is_icloud();
             self.store.save_libraries(&self.libraries);
+            // A deleted iCloud library had its folder removed: bring the empty library back.
+            if icloud {
+                if self.store.disk(&format!("{dir}/备忘录")).exists() {
+                    self.store.ensure_library_dirs(&dir);
+                } else {
+                    self.store.ensure_lib_conf_assets(&dir);
+                }
+                self.extra_folders = Self::load_extras(&self.store);
+                if !self.is_hidden_builtin(FolderId::Memo) {
+                    self.folder = FolderId::Memo;
+                } else {
+                    self.folder = FolderId::All;
+                }
+            }
         }
         self.lib_menu = None;
         cx.notify();
@@ -2576,14 +2630,13 @@ impl NotesApp {
                 l.hidden = true;
             }
             self.store.save_libraries(&self.libraries);
-            self.store.ensure_library_dirs(&lib.dir);
             self.lib_menu = None;
             self.fp = self.store.fingerprint();
             self.selected_extra = None;
-            if self.lib_folder.is_none() {
-                self.set_folder(FolderId::Memo, window, cx);
-            }
+            self.lib_folder = None;
             self.extra_folders = Self::load_extras(&self.store);
+            let next = self.fallback_folder();
+            self.set_folder(next, window, cx);
             cx.notify();
             return;
         }
@@ -2592,9 +2645,14 @@ impl NotesApp {
         self.store.save_libraries(&self.libraries);
         self.lib_menu = None;
         self.fp = self.store.fingerprint();
-        if self.lib_folder.as_deref().is_some_and(|d| d.starts_with(&prefix)) {
+        let extra_here = self.selected_extra.and_then(|i| self.extra_folders.get(i)).and_then(|e| e.dir.as_deref()).is_some_and(|d| d.starts_with(&prefix));
+        self.extra_folders = Self::load_extras(&self.store);
+        if extra_here || self.lib_folder.as_deref().is_some_and(|d| d.starts_with(&prefix)) {
             self.lib_folder = None;
-            self.set_folder(FolderId::Memo, window, cx);
+            self.selected_extra = None;
+            self.set_folder(self.fallback_folder(), window, cx);
+        } else if self.selected_extra.is_some_and(|i| i >= self.extra_folders.len()) {
+            self.selected_extra = None;
         } else if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
             let next = self.view_notes().first().map(|n| n.id.clone());
             self.selected = next;
@@ -2635,27 +2693,29 @@ impl NotesApp {
     /// 恢复: moves a trashed note back into 备忘录 (or a trashed folder back into iCloud) and
     /// refreshes the list.
     pub fn trash_restore(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(id) = self.store.restore_trash(file) {
-            if id.is_none() {
-                // a folder came back: if it is a built-in one that was deleted, show its row again
-                let title = crate::store::parse_trash_name(file).1;
-                let dir = match title.as_str() {
-                    "备忘录" => Some("iCloud/备忘录"),
-                    crate::store::QUICK_DIR => Some(crate::store::QUICK_DIR),
-                    _ => None,
-                };
-                if let Some(dir) = dir {
-                    if self.store.disk(dir).is_dir() {
-                        self.unhide_note_dir(dir);
+        if let Ok(restored) = self.store.restore_trash(file) {
+            let id = match restored {
+                crate::store::Restored::Note(id) => {
+                    if id.starts_with("iCloud/备忘录/") {
+                        self.unhide_note_dir("iCloud/备忘录");
                     }
+                    Some(id)
                 }
-            }
+                crate::store::Restored::Folder(dir) => {
+                    // a deleted built-in folder that came back shows its row again
+                    if dir == "iCloud/备忘录" || dir == crate::store::QUICK_DIR {
+                        self.unhide_note_dir(&dir);
+                    }
+                    None
+                }
+            };
             self.notes = self.store.scan();
             self.extra_folders = Self::load_extras(&self.store);
             self.fp = self.store.fingerprint();
             self.trash_items = self.store.trash_entries();
             self.trash_open = false;
-            self.folder = FolderId::Memo;
+            let fallback = self.fallback_folder();
+            self.folder = fallback;
             self.selected_extra = None;
             self.lib_folder = None;
             self.selected = id.or_else(|| self.view_notes().first().map(|n| n.id.clone()));

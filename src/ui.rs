@@ -981,7 +981,7 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
     let is_icloud = lib.is_icloud();
     let hidden_count = this.libraries.iter().filter(|l| l.hidden).count();
     let has_restore = hidden_count > 0;
-    let rows_n = 3 + if has_restore { 1 } else { 0 };
+    let rows_n = 4 + if has_restore { 1 } else { 0 };
     let menu_w = 208.0_f32;
     let menu_h = 10.0 + 28.0 * rows_n as f32;
     let mx = m.x.clamp(6.0, (vw - menu_w - 6.0).max(6.0));
@@ -1014,6 +1014,8 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
         .flex()
         .flex_col()
         .child(item("lib-menu-new".into(), "新建文档库…".to_string(), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new_lib_dialog(window, cx))));
+    let folder_idx = m.idx;
+    menu = menu.child(item("lib-menu-newfolder".into(), "新建文件夹".to_string(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.new_folder_in_lib(folder_idx, window, cx))));
     let hide_idx = m.idx;
     menu = menu.child(item("lib-menu-hide".into(), "移出侧边栏".to_string(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.hide_library(hide_idx, window, cx))));
     let del_idx = m.idx;
@@ -1040,7 +1042,7 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
             .id("lib-confirm")
             .absolute()
             .left(px(fx))
-            .top(px(my + 5.0 + 56.0))
+            .top(px(my + 5.0 + 84.0))
             .w(px(fly_w))
             .rounded(px(10.))
             .bg(ca(0xFAFAFA, 0.985))
@@ -1111,7 +1113,7 @@ fn lib_menu_layer(this: &NotesApp, m: &crate::app::LibMenu, window: &mut Window,
     // both receive the click, so ignore the ones inside their rectangles.
     let (bx0, by0, bx1, by1) = (mx - 4.0, my - 4.0, mx + menu_w + 4.0, my + menu_h + 4.0);
     let fly_rect: Option<(f32, f32)> = if m.confirm && !is_icloud { Some((fx, fly_w + 4.0)) } else if m.restore && has_restore { Some((fx, 190.0)) } else { None };
-    let (ftop, fh) = (my + 5.0 + 28.0, if m.confirm && !is_icloud { 120.0 } else { 220.0 });
+    let (ftop, fh) = (if m.confirm && !is_icloud { my + 5.0 + 84.0 } else { my + 5.0 + 28.0 }, if m.confirm && !is_icloud { 120.0 } else { 220.0 });
     let mut layer = div()
         .absolute()
         .left(px(0.))
@@ -1862,14 +1864,16 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
     let icloud_idx = this.libraries.iter().position(|l| l.is_icloud());
     let icloud_shown = icloud_idx.is_some_and(|i| !this.libraries[i].hidden);
     let mut rows: Vec<(FolderId, f32, &'static str, f32)> = Vec::new();
-    let mut lib_rows: Vec<(usize, String, f32, usize)> = Vec::new();
     let mut section_headers: Vec<(String, f32, usize)> = Vec::new();
+    // Every real folder of every library lives in `extra_folders`; each gets its y here:
+    // iCloud's under its built-in rows, each other library's under its heading.
+    let mut extra_tops: Vec<Option<f32>> = vec![None; this.extra_folders.len()];
+    let icloud_key = icloud_idx.map(|i| this.libraries[i].dir.clone()).unwrap_or_default();
     let mut y = 51.5_f32;
     if !this.is_hidden_builtin(FolderId::Quick) {
         rows.push((FolderId::Quick, y, "快速备忘录", 30.8));
         y += 32.0;
     }
-    let mut extras_top = 0.0_f32;
     if icloud_shown {
         let idx = icloud_idx.unwrap();
         let icloud_hdr = y + 12.5;
@@ -1892,9 +1896,18 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             rows.push((f, ry, label, label_left));
             ry += 32.0;
         }
-        // User-made folders (real directories and smart folders) live after the smart folders.
-        extras_top = ry;
-        y = extras_top + 32.0 * this.extra_folders.len() as f32;
+        // iCloud's user-made folders (real directories and smart folders) after the smart folders.
+        for (i, e) in this.extra_folders.iter().enumerate() {
+            let in_icloud = match e.dir.as_deref() {
+                Some(d) => d.starts_with(&format!("{icloud_key}/")),
+                None => true, // smart folders are iCloud-level
+            };
+            if in_icloud {
+                extra_tops[i] = Some(ry);
+                ry += 32.0;
+            }
+        }
+        y = ry;
     }
     for (i, lib) in this.libraries.iter().enumerate() {
         if lib.is_icloud() || lib.hidden {
@@ -1902,9 +1915,15 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         }
         let hdr = y + 12.35;
         section_headers.push((lib.name.clone(), hdr, i));
-        let top = hdr + 19.65;
-        lib_rows.push((i, lib.memo_dir(), top, this.count_lib(lib)));
-        y = top + 32.0;
+        let mut ry = hdr + 19.65;
+        let prefix = format!("{}/", lib.dir);
+        for (xi, e) in this.extra_folders.iter().enumerate() {
+            if e.dir.as_deref().is_some_and(|d| d.starts_with(&prefix)) {
+                extra_tops[xi] = Some(ry);
+                ry += 32.0;
+            }
+        }
+        y = ry;
     }
     let tag_hdr = y + 11.85;
     for (folder, top, label, label_left) in rows {
@@ -1995,10 +2014,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         s = s.child(row);
     }
     for (i, e) in this.extra_folders.iter().enumerate() {
-        if !icloud_shown {
-            break;
-        }
-        let top = extras_top + 32.0 * i as f32;
+        let Some(top) = extra_tops.get(i).copied().flatten() else { continue };
         let selected = this.tag.is_empty() && this.query.is_empty() && this.lib_folder.is_none() && this.selected_extra == Some(i);
         let count = this.count_extra(e);
         let icon: AnyElement = if e.is_smart() {
@@ -2051,66 +2067,6 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
                         .items_center()
                         .overflow_hidden()
                         .child(div().ui(13.0, 600.0).text_color(rgb(0x000000)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(e.name.clone())),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(6.))
-                        .top(px(0.))
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .child(div().ui(13.0, 400.0).text_color(c(if selected { 0x7B7B7D } else { SIDE_COUNT })).child(count.to_string())),
-                ),
-        );
-    }
-
-    // Non-iCloud libraries: a heading (right-click: 新建 / 移出 / 删除 / 恢复) and its 备忘录 row.
-    for (idx, dir, top, count) in lib_rows {
-        let selected = this.tag.is_empty() && this.query.is_empty() && this.selected_extra.is_none() && this.lib_folder.as_deref() == Some(dir.as_str());
-        s = s.child(
-            div()
-                .id(("librow", idx))
-                .absolute()
-                .left(px(9.8))
-                .top(px(top))
-                .w(px(192.4))
-                .h(px(32.))
-                .rounded(px(9.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .when(selected, |r| r.bg(c(SIDEBAR_SEL)))
-                .when(!selected, |r| r.hover(|h| h.bg(ca(0x000000, 0.05))))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        let p = ev.position;
-                        this.open_lib_menu(idx, f32::from(p.x), f32::from(p.y), cx);
-                    }),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.set_lib_folder(dir.clone(), window, cx)))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(6.5))
-                        .top(px(0.))
-                        .w(px(20.))
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg_t(icons::FOLDER, 18., 15., c(0xF0A31C))),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(30.8))
-                        .top(px(0.))
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .child(div().ui(13.0, 600.0).text_color(rgb(0x000000)).child("备忘录")),
                 )
                 .child(
                     div()

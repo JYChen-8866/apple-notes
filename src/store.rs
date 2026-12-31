@@ -80,6 +80,12 @@ pub fn parse_trash_name(name: &str) -> (String, String) {
     (String::new(), rest.to_string())
 }
 
+/// What 回收站 › 恢复 put back: the restored note's id, or the restored folder's relative path.
+pub enum Restored {
+    Note(String),
+    Folder(String),
+}
+
 /// One 文档库 (library) listed in the sidebar as a section, as Quiet.md lists its top-level
 /// folders (`folders.json`) — here kept in the app-level `libraries.json`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -158,8 +164,19 @@ impl Store {
             store.save_libraries(&store.load_libraries());
         }
         for lib in store.load_libraries() {
+            // A deleted iCloud library stays gone: no folder is recreated until it is restored
+            // or a note is written into it.
+            if lib.is_icloud() && lib.hidden {
+                continue;
+            }
             if lib.path.is_some() || store.root.join(&lib.dir).exists() || lib.is_icloud() || lib.builtin {
-                store.ensure_library_dirs(&lib.dir);
+                // A library created empty (no 备忘录 folder) stays empty; iCloud, built-in and
+                // libraries that already have a 备忘录 keep the default folder.
+                if lib.is_icloud() || lib.builtin || store.disk(&lib.memo_dir()).is_dir() {
+                    store.ensure_library_dirs(&lib.dir);
+                } else {
+                    store.ensure_lib_conf_assets(&lib.dir);
+                }
             }
         }
         // Built-in folders deleted from the sidebar stay deleted across launches: drop the empty
@@ -190,6 +207,16 @@ impl Store {
         }
         let lib = self.lib_root_by_key(dir);
         let _ = fs::create_dir_all(lib.join("备忘录"));
+        self.ensure_lib_conf_assets(dir);
+    }
+
+    /// Only the hidden `.conf/editor` and `assets/` of a library — no default 备忘录 folder, so a
+    /// library created from 新建文档库 starts empty and gets its folders from 新建文件夹.
+    pub fn ensure_lib_conf_assets(&self, dir: &str) {
+        if dir.is_empty() || dir.starts_with('.') || dir.contains('/') {
+            return;
+        }
+        let lib = self.lib_root_by_key(dir);
         let _ = fs::create_dir_all(lib.join(CONF).join("editor"));
         let _ = fs::create_dir_all(lib.join(ASSETS));
     }
@@ -562,23 +589,27 @@ impl Store {
         let libs = self.load_libraries();
         let icloud_dir = libs.iter().find(|l| l.is_icloud()).map(|l| l.dir.clone()).unwrap_or_else(|| ICLOUD_DIR.to_string());
         let mut out: Vec<String> = vec![QUICK_DIR.to_string()];
-        let mut subs: Vec<String> = fs::read_dir(self.lib_root_by_key(&icloud_dir))
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-                    .filter(|n| !n.starts_with('.') && n != ASSETS)
-                    .collect()
-            })
-            .unwrap_or_default();
-        subs.sort();
-        for s in subs {
+        let subdirs = |root: PathBuf| -> Vec<String> {
+            let mut subs: Vec<String> = fs::read_dir(root)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().is_dir())
+                        .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                        .filter(|n| !n.starts_with('.') && n != ASSETS)
+                        .collect()
+                })
+                .unwrap_or_default();
+            subs.sort();
+            subs
+        };
+        for s in subdirs(self.lib_root_by_key(&icloud_dir)) {
             out.push(format!("{icloud_dir}/{s}"));
         }
         for l in &libs {
             if !l.is_icloud() {
-                let d = l.memo_dir();
-                if !out.contains(&d) { out.push(d); }
+                for s in subdirs(self.lib_root_by_key(&l.dir)) {
+                    out.push(format!("{}/{s}", l.dir));
+                }
             }
         }
         out
@@ -587,16 +618,24 @@ impl Store {
     /// Create a user folder inside the iCloud library: `iCloud/<name>` (Quiet.md's file-name
     /// rules, numbered ` (2)` … when taken). Returns the directory path relative to the root.
     pub fn create_folder(&self, name: &str) -> io::Result<String> {
+        self.create_folder_in(ICLOUD_DIR, name)
+    }
+
+    /// Create a folder inside any library: `<library>/<name>` (Quiet.md's file-name rules,
+    /// numbered ` (2)` … when taken). `lib_key` is a library's `dir` (`iCloud`, `TT`, …).
+    pub fn create_folder_in(&self, lib_key: &str, name: &str) -> io::Result<String> {
+        let key = if lib_key.is_empty() { ICLOUD_DIR } else { lib_key };
         let base = data::file_name(name);
-        let parent = self.lib_root_by_key(ICLOUD_DIR);
+        let parent = self.lib_root_by_key(key);
         let mut dir = base.clone();
         let mut n = 2;
-        while parent.join(&dir).exists() || BUILTIN_DIRS.contains(&format!("{ICLOUD_DIR}/{dir}").as_str()) {
+        while parent.join(&dir).exists() || (key == ICLOUD_DIR && (dir == "备忘录" || BUILTIN_DIRS.contains(&format!("{ICLOUD_DIR}/{dir}").as_str()))) {
             dir = data::numbered(&base, n);
             n += 1;
         }
+        fs::create_dir_all(&parent)?;
         fs::create_dir_all(parent.join(&dir))?;
-        Ok(format!("{ICLOUD_DIR}/{dir}"))
+        Ok(format!("{key}/{dir}"))
     }
 
     /// The iCloud library's `.conf` directory (holds smart folders, pinned notes, seed data).
@@ -926,6 +965,23 @@ impl Store {
         Ok(())
     }
 
+    /// Where a trashed folder came from: `<trash file name> → original relative folder path`
+    /// (e.g. `20261231-154603-工作 → TT/工作`), in `trash/.origins.json`.
+    fn trash_origins_file(&self) -> PathBuf {
+        self.root.join(TRASH_DIR).join(".origins.json")
+    }
+
+    fn load_trash_origins(&self) -> std::collections::HashMap<String, String> {
+        fs::read_to_string(self.trash_origins_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save_trash_origins(&self, map: &std::collections::HashMap<String, String>) {
+        let _ = fs::create_dir_all(self.root.join(TRASH_DIR));
+        if let Ok(t) = serde_json::to_string_pretty(map) {
+            let _ = atomic_write(&self.trash_origins_file(), &t);
+        }
+    }
+
     /// Delete a user folder → move the whole directory into `trash/` as a folder entry
     /// (timestamped, never destroyed). Restoring puts the folder back.
     pub fn trash_folder(&self, dir: &str) -> io::Result<()> {
@@ -944,11 +1000,14 @@ impl Store {
             fname = format!("{stamp}-{}", data::numbered(&base, n));
             n += 1;
         }
-        let dst = trash_dir.join(fname);
+        let dst = trash_dir.join(&fname);
         if fs::rename(&src, &dst).is_err() {
             copy_dir(&src, &dst)?;
             let _ = fs::remove_dir_all(&src);
         }
+        let mut origins = self.load_trash_origins();
+        origins.insert(fname, dir.to_string());
+        self.save_trash_origins(&origins);
         Ok(())
     }
 
@@ -985,9 +1044,9 @@ impl Store {
     }
 
     /// Put a trashed item back: a note goes into iCloud's 备忘录 under its title (numbered
-    /// ` (2)` when taken) and its new path is returned; a folder goes back into iCloud under its
-    /// name and `None` is returned.
-    pub fn restore_trash(&self, file: &str) -> io::Result<Option<String>> {
+    /// ` (2)` when taken); a folder goes back into the library it came from under its name (an
+    /// empty default `备忘录` / `快速备忘录` folder left behind is taken over).
+    pub fn restore_trash(&self, file: &str) -> io::Result<Restored> {
         if file.is_empty() || file.contains('/') || file.starts_with('.') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a trash file"));
         }
@@ -997,9 +1056,19 @@ impl Store {
         }
         let (_, title) = parse_trash_name(file);
         if src.is_dir() {
+            let mut origins = self.load_trash_origins();
+            let origin = origins.remove(file).filter(|o| !o.trim().is_empty());
             let base = data::file_name(if title.is_empty() { "恢复的文件夹" } else { &title });
-            // 快速备忘录 lives at the root (not under iCloud); other folders go back into iCloud.
-            let parent = if base == QUICK_DIR { self.root.clone() } else { self.lib_root_by_key(ICLOUD_DIR) };
+            // Back into the library the folder came from: its original parent (the library root
+            // for `TT/工作` → `TT`, `iCloud/工作` → `iCloud`, the app root for `快速备忘录`). Old
+            // entries without a recorded origin go to iCloud.
+            let (parent, rel_parent) = match origin.as_deref() {
+                Some(o) => match o.rsplit_once('/') {
+                    Some((p, _)) => (self.disk(&format!("{p}/")), Some(p.to_string())),
+                    None => (self.root.clone(), None),
+                },
+                None => (self.lib_root_by_key(ICLOUD_DIR), Some(ICLOUD_DIR.to_string())),
+            };
             fs::create_dir_all(&parent)?;
             let mut name = base.clone();
             let mut n = 2;
@@ -1021,18 +1090,23 @@ impl Store {
                 copy_dir(&src, &dst)?;
                 fs::remove_dir_all(&src)?;
             }
-            return Ok(None);
+            self.save_trash_origins(&origins);
+            let rel = match rel_parent {
+                Some(p) => format!("{p}/{name}"),
+                None => name,
+            };
+            return Ok(Restored::Folder(rel));
         }
         let memo = format!("{ICLOUD_DIR}/备忘录");
         let stem = self.unique_stem(&memo, &title);
-        let dir = self.root.join(&memo);
+        let dir = self.disk(&memo);
         fs::create_dir_all(&dir)?;
         let dst = dir.join(format!("{stem}.md"));
         if fs::rename(&src, &dst).is_err() {
             fs::copy(&src, &dst)?;
             fs::remove_file(&src)?;
         }
-        Ok(Some(format!("{memo}/{stem}.md")))
+        Ok(Restored::Note(format!("{memo}/{stem}.md")))
     }
 
     /// 永久删除 one trashed note or folder.
@@ -1041,6 +1115,10 @@ impl Store {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a trash file"));
         }
         let path = self.root.join(TRASH_DIR).join(file);
+        let mut origins = self.load_trash_origins();
+        if origins.remove(file).is_some() {
+            self.save_trash_origins(&origins);
+        }
         if path.is_dir() {
             fs::remove_dir_all(path)
         } else if path.is_file() {
@@ -1063,6 +1141,7 @@ impl Store {
                 }
             }
         }
+        let _ = fs::remove_file(self.trash_origins_file());
     }
 
     /// 移动到: move a note's file into another folder directory (same title, ` (2)` if taken).
@@ -1354,5 +1433,37 @@ mod folder_delete_tests {
         assert!(root.join("iCloud/备忘录/a.md").exists());
         assert!(!root.join("iCloud/备忘录 (2)").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_folder_trash_and_restore_back_to_same_library() {
+        let root = std::env::temp_dir().join(format!("an-lib-folder-{}", std::process::id()));
+        let ext = std::env::temp_dir().join(format!("an-lib-folder-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&ext);
+        fs::create_dir_all(&ext).unwrap();
+        let s = Store { root: root.clone() };
+        let mut libs = s.load_libraries();
+        libs.push(Library { id: "lib-t".into(), name: "TT".into(), dir: "TT".into(), path: Some(ext.to_string_lossy().to_string()), builtin: false, hidden: false });
+        s.save_libraries(&libs);
+        s.ensure_lib_conf_assets("TT");
+        assert!(ext.join(".conf/editor").is_dir());
+        assert!(!ext.join("备忘录").exists(), "empty library has no default folder");
+        let dir = s.create_folder_in("TT", "工作").unwrap();
+        assert_eq!(dir, "TT/工作");
+        assert!(ext.join("工作").is_dir());
+        fs::write(ext.join("工作/a.md"), "x").unwrap();
+        assert!(s.folders().contains(&"TT/工作".to_string()));
+        s.trash_folder(&dir).unwrap();
+        assert!(!ext.join("工作").exists());
+        let entry = s.trash_entries().into_iter().find(|t| t.folder && t.title == "工作").unwrap();
+        match s.restore_trash(&entry.file).unwrap() {
+            Restored::Folder(rel) => assert_eq!(rel, "TT/工作"),
+            _ => panic!("folder expected"),
+        }
+        assert!(ext.join("工作/a.md").exists(), "restored into the TT library");
+        assert!(!root.join("iCloud/工作").exists(), "not into iCloud");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&ext);
     }
 }
