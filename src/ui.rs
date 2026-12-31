@@ -64,6 +64,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::FindInDoc, window, cx| this.find_in_doc(false, window, cx)))
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::ReplaceInDoc, window, cx| this.find_in_doc(true, window, cx)))
         .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::ToggleAi, window, cx| this.toggle_ai(window, cx)))
+        .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::QuickCapture, window, cx| this.open_quick_capture(window, cx)))
         .on_key_down(cx.listener(|this: &mut NotesApp, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key == "escape" && this.escape_top(window, cx) {
                 cx.stop_propagation();
@@ -270,6 +271,11 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
     // 文档库内搜索 dialog (clicking an inline `#tag` in the editor emits EditorEvent::Search).
     if let Some(dlg) = &this.search_dlg {
         root = root.child(search_dialog_layer(this, dlg, window, cx));
+    }
+
+    // 速记 (⌘⇧N): input-only popup; Enter saves into 快速备忘录.
+    if let Some(dlg) = &this.quick_capture {
+        root = root.child(quick_capture_layer(this, dlg, window, cx));
     }
 
     root
@@ -5357,4 +5363,106 @@ fn ai_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp>) -
         .child(pop_divider())
         .child(row(cx, "ai-act-create", "create", icons::AI_PEN, "创作…"));
     card.into_any_element()
+}
+
+
+/// 速记 popup (⌘⇧N): a centred input-only card over a light scrim. Enter saves the text as a
+/// note in 快速备忘录, Esc / clicking outside closes it.
+fn quick_capture_layer(this: &NotesApp, dlg: &crate::app::QuickCaptureDlg, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let (vw, vh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+    let (dw, dh) = (540.0_f32, 112.0_f32);
+    let left = ((vw - dw) / 2.0).max(0.0);
+    let top = ((vh - dh) * 0.32).max(24.0);
+    let focused = input_focused(&dlg.input, window, cx);
+    div()
+        .id("quick-capture-layer")
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .size_full()
+        .child(
+            div()
+                .id("quick-capture-scrim")
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .size_full()
+                .bg(ca(0x000000, 0.18))
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_quick_capture(window, cx))),
+        )
+        .child(
+            div()
+                .id("quick-capture")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(dw))
+                .h(px(dh))
+                .rounded(px(16.))
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(c(0xE2E2E4))
+                .shadow(vec![
+                    BoxShadow { color: ca(0x000000, 0.20), offset: point(px(0.), px(14.)), blur_radius: px(44.), spread_radius: px(0.), inset: false },
+                    BoxShadow { color: ca(0x000000, 0.10), offset: point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.), inset: false },
+                ])
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx_stop())
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_quick_capture(window, cx);
+                    }
+                }))
+                .child(div().absolute().left(px(22.)).top(px(18.)).ui(13.0, 700.0).text_color(c(INK)).child("速记"))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(20.))
+                        .top(px(44.))
+                        .w(px(dw - 40.))
+                        .h(px(36.))
+                        .rounded(px(10.))
+                        .bg(rgb(0xffffff))
+                        .when(focused, |d| d.border_4().border_color(c(0xF3C670)))
+                        .when(!focused, |d| d.border_1().border_color(c(0xE4E4E6)))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(&dlg.input)
+                                    .id("quick-capture-input")
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(px(26.))
+                                    .w_full()
+                                    .px(px(0.))
+                                    .text_size(px(14.0))
+                                    .text_color(c(INK)),
+                            ),
+                        ),
+                )
+                .child(div().absolute().left(px(22.)).top(px(86.)).ui(11.5, 400.0).text_color(c(0x8E8E93)).child("Enter 保存到快速备忘录 · Esc 取消"))
+                .child({
+                    let can = !dlg.input.read(cx).value().trim().is_empty();
+                    div()
+                        .id("quick-capture-save")
+                        .absolute()
+                        .right(px(20.))
+                        .top(px(80.))
+                        .h(px(22.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(c(if can { 0xFAAB1F } else { 0xE7E7E7 }))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(can, |d| d.hover(|s| s.opacity(0.85)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_quick_capture(window, cx)))
+                        .child(div().ui(12.0, 600.0).text_color(if can { rgb(0xffffff) } else { rgb(0x8E8E93) }).child("保存"))
+                }),
+        )
+        .into_any_element()
 }

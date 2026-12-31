@@ -179,6 +179,10 @@ Executing a note's fenced code block on a remote, sandboxed runner:
 - **Client** (`src/runner.rs`): ureq POST + SSE parsing on a worker thread, polled by a GPUI task, same pattern as the AI provider; `RunPanel` state on `NotesApp` (`run_code_block` / `stop_run` / `insert_run_result` / `close_run`).
 - **Safety**: only the code block text is sent; the runner is not exposed to the host filesystem, note library or credentials by default; AI-generated code is never run automatically (only the explicit 运行代码块 menu action).
 
+## 速记 (quick capture)
+
+Press `⌘⇧N` anywhere in the app: a small input-only popup appears over a light scrim (title 速记, one focused field, `Enter 保存到快速备忘录 · Esc 取消`, 保存 button). `Enter` (or 保存) turns the text into a new note in `快速备忘录/` — the first line becomes the title (file name), the remaining lines the body — then opens it in 快速备忘录 with the sidebar counts updated. `Esc`, clicking the scrim or the × cancels. The editor gets keyboard focus at launch so shortcuts work immediately. (`⌘⇧N` is an in-app shortcut; a system-wide global hotkey would need a separate macOS Carbon/NSEvent registration.)
+
 ## Storage (Quiet.md's library model)
 
 The sidebar mirrors a real folder — the same model as Quiet.md:
@@ -189,7 +193,9 @@ The sidebar mirrors a real folder — the same model as Quiet.md:
 │   ├── settings.json                     ← leaf-editor preferences
 │   ├── layout.json                       ← note-list column widths
 │   ├── libraries.json                    ← 文档库 list (iCloud / QQ / user libraries)
-│   └── ai.json                           ← AI assistant config (provider / model / key / steps)
+│   ├── ai.json                           ← AI assistant config (provider / model / key / steps)
+│   ├── runner.json                       ← remote code runner URL / token
+│   └── note-meta.json                    ← per-note table column widths (like Quiet.md's Meta)
 ├── trash/                                ← 垃圾箱: deleted notes from every library
 ├── 快速备忘录/                           ← Quick Notes (app-level special folder = directory)
 ├── iCloud/                               ← a 文档库

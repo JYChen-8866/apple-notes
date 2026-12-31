@@ -108,6 +108,14 @@ impl Library {
     pub fn assets_dir(&self) -> String { format!("{}/{}", self.dir, ASSETS) }
 }
 
+/// Per-note metadata that Markdown cannot hold, kept in `.conf/note-meta.json` keyed by note id
+/// (Quiet.md keeps the same in its library Meta): table column widths.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct NoteMeta {
+    #[serde(default)]
+    pub tables: Vec<Vec<f32>>,
+}
+
 /// Column widths the user dragged (`layout.json`): the note list's width with the
 /// sidebar open (default 235) and with it folded away (default 284).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -648,6 +656,18 @@ impl Store {
         let _ = fs::create_dir_all(self.root.join(CONF));
         if let Ok(text) = serde_json::to_string_pretty(&File { libraries: list }) {
             let _ = atomic_write(&self.app_file(LIBRARIES_FILE), &text);
+        }
+    }
+
+    /// Per-note metadata from `.conf/note-meta.json`.
+    pub fn load_note_meta(&self) -> std::collections::HashMap<String, NoteMeta> {
+        fs::read_to_string(self.app_file("note-meta.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save_note_meta(&self, map: &std::collections::HashMap<String, NoteMeta>) {
+        let _ = fs::create_dir_all(self.root.join(CONF));
+        if let Ok(t) = serde_json::to_string_pretty(map) {
+            let _ = atomic_write(&self.app_file("note-meta.json"), &t);
         }
     }
 

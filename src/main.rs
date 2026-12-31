@@ -70,6 +70,7 @@ fn main() {
             KeyBinding::new("cmd-f", leaf_editor::shell::FindInDoc, None),
             KeyBinding::new("cmd-shift-h", leaf_editor::shell::ReplaceInDoc, None),
             KeyBinding::new("cmd-shift-a", app::ToggleAi, None),
+            KeyBinding::new("cmd-shift-n", app::QuickCapture, None),
         ]);
         // The shortcut registry behind 设置 › 快捷键 (records the bound keys; nothing to record).
         leaf_editor::shortcuts::init(cx);

@@ -15,7 +15,7 @@ use crate::data::{self, FolderId, Note};
 use crate::store::{Fingerprint, Library, Store, TrashEntry};
 use crate::ui;
 
-actions!(apple_notes, [ToggleAi]);
+actions!(apple_notes, [ToggleAi, QuickCapture]);
 
 /// Autosave debounce after the last editor change.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -414,6 +414,12 @@ pub struct NewLibDlg {
     _sub: Subscription,
 }
 
+/// 速记: a small input-only popup (⌘⇧N); Enter saves the text as a note in 快速备忘录.
+pub struct QuickCaptureDlg {
+    pub input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 pub struct SearchDlg {
     pub input: Entity<InputState>,
     _sub: Option<Subscription>,
@@ -500,6 +506,10 @@ pub struct NotesApp {
     pub ai_base_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
     pub ai_key_input: Entity<InputState>,
+    /// 速记 popup (⌘⇧N), while open.
+    pub quick_capture: Option<QuickCaptureDlg>,
+    /// Per-note metadata `.conf/note-meta.json` (table column widths, like Quiet.md's Meta).
+    pub note_meta: std::collections::HashMap<String, crate::store::NoteMeta>,
     /// 代码运行 (remote runner): config (`.conf/runner.json`), the output panel and its task.
     pub runner_cfg: RunnerConfig,
     pub run_panel: Option<RunPanel>,
@@ -720,6 +730,8 @@ impl NotesApp {
             ai_base_input,
             ai_model_input,
             ai_key_input,
+            quick_capture: None,
+            note_meta: store.load_note_meta(),
             runner_cfg,
             run_panel: None,
             run_scroll: ScrollHandle::new(),
@@ -739,6 +751,11 @@ impl NotesApp {
             _poll_task: None,
         };
         app.open_editor(window, cx);
+        // Give the editor keyboard focus at launch so shortcuts (⌘F, ⌘⇧N, ⌘⇧A, Esc) work at once.
+        if let Some(ed) = &app.editor {
+            let f = ed.read(cx).focus().clone();
+            window.focus(&f, cx);
+        }
         // Another program (or Finder) may change the library: look again every so often.
         app._poll_task = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(POLL_EVERY).await;
@@ -884,8 +901,12 @@ impl NotesApp {
                             self.editor_note = Some(new_id.clone());
                         }
                         if let Some(pi) = self.pinned.iter().position(|p| p == &id) {
-                            self.pinned[pi] = new_id;
+                            self.pinned[pi] = new_id.clone();
                             self.store.save_pinned(&self.pinned);
+                        }
+                        if let Some(m) = self.note_meta.remove(&id) {
+                            self.note_meta.insert(new_id.clone(), m);
+                            self.store.save_note_meta(&self.note_meta);
                         }
                     }
                     self.notes[idx].dirty = false;
@@ -2404,12 +2425,18 @@ impl NotesApp {
         let md = note.markdown();
         let title = note.title.clone();
         let modified = note.timestamp();
+        // Table widths live outside the Markdown (Quiet.md's Meta → our .conf/note-meta.json):
+        // without them a freshly inserted (unsized) table would come back at its text widths.
+        let stored_tables = self.note_meta.get(&note.id).map(|m| m.tables.clone()).unwrap_or_default();
         // leaf-editor keeps its own data (settings, attachments) per library: point it at the
         // active note's library `.conf/editor` before opening the note.
         let lib_dir = self.store.library_dir_of(&note.dir);
         leaf_editor::set_root(leaf_editor::library_root(&self.store.editor_root_in(&lib_dir)));
         let editor = cx.new(|cx| {
             let mut ed = leaf_editor::EditorState::from_markdown(&md, &title, modified, leaf_editor::PageWidth::Full, window, cx);
+            if !stored_tables.is_empty() {
+                leaf_editor::markdown::apply_table_widths(&mut ed.core.doc.blocks, &stored_tables);
+            }
             // Every note is a Markdown file: Quiet.md's Markdown mode (`e.markdown = meta.markdown;
             // e.core.markdown = e.markdown;` in its app.rs). The "/" menu, the "+" insert panel and
             // the block handle's turn-into menu then offer only blocks Markdown writes back, and
@@ -2433,12 +2460,30 @@ impl NotesApp {
                     return;
                 }
                 if matches!(ev, leaf_editor::EditorEvent::Changed) {
-                    let (md, props, title) = {
+                    let (md, props, title, tables) = {
                         let ed = editor.read(cx);
                         let doc = ed.document();
-                        (ed.markdown(), doc.props.clone().unwrap_or_default(), doc.title.text.trim().to_string())
+                        (ed.markdown(), doc.props.clone().unwrap_or_default(), doc.title.text.trim().to_string(), leaf_editor::markdown::table_widths(&doc.blocks))
                     };
                     if let Some(id) = this.editor_note.clone().or_else(|| this.selected.clone()) {
+                        // Table widths (like Quiet.md's Meta): keep them in .conf/note-meta.json so
+                        // reopening a note restores unsized (full-width) and resized tables alike.
+                        let meta_changed = match (tables.is_empty(), this.note_meta.get(&id)) {
+                            (true, None) => false,
+                            (true, Some(m)) if m.tables.is_empty() => false,
+                            (false, Some(m)) if m.tables == tables => false,
+                            _ => {
+                                if tables.is_empty() {
+                                    this.note_meta.remove(&id);
+                                } else {
+                                    this.note_meta.insert(id.clone(), crate::store::NoteMeta { tables: tables.clone() });
+                                }
+                                true
+                            }
+                        };
+                        if meta_changed {
+                            this.store.save_note_meta(&this.note_meta);
+                        }
                         let mut changed = false;
                         if let Some(n) = this.notes.iter_mut().find(|n| n.id == id) {
                             let title_changed = !title.is_empty() && n.title != title;
@@ -2466,9 +2511,108 @@ impl NotesApp {
         self._editor_sub = Some(sub);
     }
 
+    /* ─────────────────────────── 速记 (quick capture) ─────────────────────────── */
+
+    /// ⌘⇧N: a small input-only popup. Enter saves the text as a note in 快速备忘录; Esc cancels.
+    pub fn open_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(qc) = &self.quick_capture {
+            let h = qc.input.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+            cx.notify();
+            return;
+        }
+        self.flush_save(cx);
+        self.menu = None;
+        self.ctx_menu = None;
+        self.note_menu = None;
+        self.lib_menu = None;
+        self.popover = None;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入速记内容…"));
+        let sub = cx.subscribe_in(&input, window, |this: &mut NotesApp, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_quick_capture(window, cx),
+            InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+                let _ = input;
+                cx.notify();
+            }
+            _ => {}
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.quick_capture = Some(QuickCaptureDlg { input, _sub: sub });
+        cx.notify();
+    }
+
+    pub fn close_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_capture = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Enter in 速记: write the text as a new note in 快速备忘录 (first line = title, rest = body),
+    /// then open it in 快速备忘录.
+    pub fn save_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(qc) = &self.quick_capture else { return };
+        let raw = qc.input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.close_quick_capture(window, cx);
+            return;
+        }
+        self.flush_save(cx);
+        let mut lines = raw.lines();
+        let first = lines.next().unwrap_or("").trim().trim_start_matches('#').trim().to_string();
+        let rest = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+        let title = if first.is_empty() { "速记".to_string() } else { first.chars().take(40).collect::<String>() };
+        let now = chrono::Local::now();
+        let date = format!("{}/{}/{}", now.format("%Y"), now.format("%-m"), now.format("%-d"));
+        let time = now.format("%H:%M").to_string();
+        let dir = "快速备忘录";
+        let stem = self.store.unique_stem(dir, &title);
+        let yaml = data::compose_yaml(&date, &time, &[]);
+        let mut note = Note {
+            id: String::new(),
+            dir: dir.to_string(),
+            title: stem.clone(),
+            tags: Vec::new(),
+            date,
+            time,
+            body: rest,
+            yaml,
+            dirty: true,
+            mtime: now.timestamp().max(0) as u64,
+        };
+        let Ok(id) = self.store.save(&note) else {
+            self.close_quick_capture(window, cx);
+            return;
+        };
+        note.id = id.clone();
+        note.dirty = false;
+        self.notes.push(note);
+        self.fp = self.store.fingerprint();
+        self.quick_capture = None;
+        // show it in 快速备忘录
+        self.folder = FolderId::Quick;
+        self.selected_extra = None;
+        self.lib_folder = None;
+        self.tag = TagFilter::default();
+        self.query.clear();
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.selected = Some(id);
+        self.editor_note = None;
+        self.list_scroll.set_offset(point(px(0.), px(0.)));
+        self.open_editor(window, cx);
+        if let Some(ed) = &self.editor {
+            let f = ed.read(cx).focus().clone();
+            window.focus(&f, cx);
+        }
+        cx.notify();
+    }
+
     /// Esc: close the topmost overlay — dialogs, menus/popovers, AI panel, run panel.
     /// Returns true when something was closed.
     pub fn escape_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.quick_capture.is_some() {
+            self.close_quick_capture(window, cx);
+            return true;
+        }
         if self.new_lib.is_some() {
             self.close_new_lib_dialog(window, cx);
             return true;
