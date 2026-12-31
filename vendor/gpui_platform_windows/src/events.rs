@@ -472,6 +472,32 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+        // apple-notes: an IME (or DefWindowProc after a key the IME left alone) can deliver
+        // Enter / Backspace as WM_CHAR control characters. gpui drops control characters, so
+        // turn them back into the key presses the bindings expect (Enter = newline, Backspace =
+        // delete). A key gpui already handled never reaches WM_CHAR (TranslateMessage is
+        // skipped), so this cannot double-fire.
+        let named = match wparam.loword() {
+            0x0D | 0x0A => Some("enter"),
+            0x08 => Some("backspace"),
+            0x7F => Some("delete"),
+            _ => None,
+        };
+        if let Some(key) = named {
+            let input = PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke { modifiers: current_modifiers(), key: key.to_string(), key_char: None },
+                is_held: false,
+                prefer_character_input: false,
+            });
+            if let Some(mut func) = self.state.callbacks.input.take() {
+                let handled = !func(input).propagate;
+                self.state.callbacks.input.set(Some(func));
+                if handled {
+                    return Some(0);
+                }
+            }
+            return None;
+        }
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
@@ -1564,7 +1590,13 @@ where
         if composing {
             return None;
         }
-        let real = VIRTUAL_KEY(unsafe { ImmGetVirtualKey(hwnd) } as u16);
+        let mut real = VIRTUAL_KEY(unsafe { ImmGetVirtualKey(hwnd) } as u16);
+        if real.0 == 0 || real == VK_PROCESSKEY {
+            // ImmGetVirtualKey only knows keys the IME has already seen: fall back to the scan
+            // code in the message (bits 16..23), which is always the physical key pressed.
+            let scan = ((lparam.0 as u32) >> 16) & 0xFF;
+            real = VIRTUAL_KEY(unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) } as u16);
+        }
         let named = parse_immutable(real).is_some_and(|k| k != "space");
         if real.0 == 0 || real == VK_PROCESSKEY || !(named || modifiers.control) {
             return None;
