@@ -3950,8 +3950,8 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
     let (dot, status) = match run.status {
         RunStatus::Running => (0xFAAB1F, "运行中…"),
         RunStatus::Done => (0x34C759, "完成"),
-        RunStatus::Failed => (0xFF3B30, "失败"),
-        RunStatus::TimedOut => (0xFF3B30, "超时"),
+        RunStatus::Failed => (0xFF3B30, "运行失败"),
+        RunStatus::TimedOut => (0xFF3B30, "运行超时"),
         RunStatus::Cancelled => (0x8E8E93, "已停止"),
     };
     let mono = Font { family: "Menlo".into(), ..ui_font(400.0) };
@@ -3980,7 +3980,28 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
                 .child(div().ui(12.0, 500.0).text_color(c(INK)).child("停止")),
         );
     } else {
-        if run.has_output() {
+        if run.failed() {
+            let reason = run.failure_text();
+            head = head.child(
+                div()
+                    .id("run-copy-error")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .bg(c(0xE7E7E7))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(0xDDDDDD)))
+                    .on_click(cx.listener(move |_this, _: &ClickEvent, _w, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(reason.clone()));
+                        cx.notify();
+                    }))
+                    .child(div().ui(12.0, 500.0).text_color(c(INK)).child("复制失败原因")),
+            );
+        }
+        if run.has_output() && !run.failed() {
             head = head.child(
                 div()
                     .id("run-insert")
@@ -4016,14 +4037,26 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
     }
     let mut body = div().id("run-body").flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(10.)).flex_1().min_h(px(0.)).overflow_y_scroll();
     let mut lines = 0usize;
-    for (text, color) in [(&run.stdout, 0x1D1D1D_u32), (&run.stderr, 0xB3261E)] {
-        for line in text.split('\n') {
-            if lines >= 120 {
-                body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(0x8E8E93)).child("…"));
-                break;
+    if run.failed() {
+        // A failed run (e.g. rustc diagnostics) can be long: don't render it in the panel —
+        // just say it failed, with 复制失败原因 in the header for the full text.
+        body = body.child(
+            div()
+                .py(px(4.))
+                .ui(12.5, 400.0)
+                .text_color(c(0x6E6E73))
+                .child(if run.status == RunStatus::TimedOut { "运行超时，点击「复制失败原因」查看详情" } else { "运行失败，点击「复制失败原因」查看详情" }),
+        );
+    } else if run.status != RunStatus::Cancelled {
+        for (text, color) in [(&run.stdout, 0x1D1D1D_u32), (&run.stderr, 0xB3261E)] {
+            for line in text.split('\n') {
+                if lines >= 120 {
+                    body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(0x8E8E93)).child("…"));
+                    break;
+                }
+                body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(color)).child(line.to_string()));
+                lines += 1;
             }
-            body = body.child(div().font(mono.clone()).text_size(px(12.)).line_height(px(18.)).text_color(c(color)).child(line.to_string()));
-            lines += 1;
         }
     }
     div()

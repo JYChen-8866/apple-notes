@@ -104,6 +104,19 @@ impl RunPanel {
     pub fn has_output(&self) -> bool {
         !self.stdout.trim().is_empty() || !self.stderr.trim().is_empty()
     }
+    /// What a failed run copies: stderr (compiler diagnostics / crash), else stdout, else the message.
+    pub fn failure_text(&self) -> String {
+        if !self.stderr.trim().is_empty() {
+            self.stderr.trim_end().to_string()
+        } else if !self.stdout.trim().is_empty() {
+            self.stdout.trim_end().to_string()
+        } else {
+            self.message.clone()
+        }
+    }
+    pub fn failed(&self) -> bool {
+        matches!(self.status, RunStatus::Failed | RunStatus::TimedOut)
+    }
 }
 
 const MAX_SHOWN_OUT: usize = 20_000;
