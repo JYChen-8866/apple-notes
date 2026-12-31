@@ -485,13 +485,101 @@ fn legacy_library_key(lib: &crate::store::Library) -> String {
     }
 }
 
-fn copy_remote_object(remote: &dyn Remote, src: &str, dst: &str) -> Result<(), SyncError> {
-    if let Some(obj) = remote.get(src)? {
-        match remote.put_create(dst, &obj.body)? {
-            PutOutcome::Written { .. } | PutOutcome::PreconditionFailed => {}
+fn put_overwrite(remote: &dyn Remote, key: &str, body: &[u8]) -> Result<(), SyncError> {
+    match remote.put_create(key, body)? {
+        PutOutcome::Written { .. } => Ok(()),
+        PutOutcome::PreconditionFailed => {
+            if let Some(o) = remote.get(key)? {
+                match remote.put_update(key, body, &o.etag)? {
+                    PutOutcome::Written { .. } => Ok(()),
+                    PutOutcome::PreconditionFailed => Err(SyncError::RetryConflict),
+                }
+            } else {
+                Ok(())
+            }
         }
     }
+}
+
+/// Legacy manifests/blobs had their `sync_id` (path) bound into the AEAD AAD, so they cannot be
+/// copied byte-for-byte into a new `spaces/<id>/` path. Decrypt with the legacy sync id, then
+/// re-encrypt the manifest and every referenced blob with `new_sync_id`.
+fn reencrypt_legacy_manifest(
+    remote: &dyn Remote,
+    vk: &VaultKey,
+    vault_id: &str,
+    legacy_sync_id: &str,
+    legacy_manifest_body: &[u8],
+    new_sync_id: &str,
+) -> Result<(), SyncError> {
+    let mut m = notes_sync::decrypt_manifest(vk, vault_id, legacy_sync_id, legacy_manifest_body)?;
+    let mut reencrypt_blob = |old_blob: &str, plain_sha: &str| -> Result<String, SyncError> {
+        let old_key = format!("v1/{legacy_sync_id}/blobs/{}/{}", &old_blob[..2], old_blob);
+        let old_obj = remote
+            .get(&old_key)?
+            .ok_or_else(|| SyncError::CorruptBlob(format!("legacy blob missing: {old_key}")))?;
+        let plain = notes_sync::crypto::decrypt_blob(vk, vault_id, legacy_sync_id, plain_sha, &old_obj.body)?;
+        let (new_key, ct, _) = notes_sync::crypto::encrypt_blob(vk, vault_id, new_sync_id, &plain);
+        let new_obj_key = format!("v1/{new_sync_id}/blobs/{}/{}", &new_key[..2], new_key);
+        match remote.put_create(&new_obj_key, &ct)? {
+            PutOutcome::Written { .. } | PutOutcome::PreconditionFailed => {}
+        }
+        Ok(new_key)
+    };
+    let keys: Vec<String> = m.entries.keys().cloned().collect();
+    for k in keys {
+        let Some(e) = m.entries.get_mut(&k) else { continue };
+        let old_blob = e.blob.clone();
+        e.blob = reencrypt_blob(&old_blob, &e.plain_sha)?;
+        for h in e.history.iter_mut() {
+            let old_h = h.blob.clone();
+            h.blob = reencrypt_blob(&old_h, &h.plain_sha)?;
+        }
+    }
+    let new_body = notes_sync::encrypt_manifest(vk, vault_id, new_sync_id, &m)?;
+    put_overwrite(remote, &format!("v1/{new_sync_id}/manifest.bin"), &new_body)?;
     Ok(())
+}
+
+/// A space committed by the old (buggy) migration may hold a raw legacy manifest whose AAD does
+/// not match its new path ("manifest decrypt failed"). Find the byte-identical legacy source,
+/// re-encrypt it into the space, and return true when repaired.
+fn repair_space_manifest(
+    remote: &dyn Remote,
+    vk: &VaultKey,
+    vault_id: &str,
+    base: &str,
+    engine_sync_id: &str,
+) -> Result<bool, SyncError> {
+    let key = format!("v1/{engine_sync_id}/manifest.bin");
+    let Some(o) = remote.get(&key)? else { return Ok(false) };
+    if notes_sync::decrypt_manifest(vk, vault_id, engine_sync_id, &o.body).is_ok() {
+        return Ok(false);
+    }
+    let prefix = format!("v1/{base}/");
+    let keys: Vec<String> = remote.list(&prefix)?.into_iter().map(|(k, _)| k).collect();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for k in &keys {
+        let Some(rel) = k.strip_prefix(&prefix) else { continue };
+        if rel == "manifest.bin" {
+            candidates.push((base.to_string(), k.clone()));
+        } else if let Some(rest) = rel.strip_prefix("libs/") {
+            if let Some(lk) = rest.strip_suffix("/manifest.bin") {
+                if !lk.is_empty() && !lk.contains('/') {
+                    candidates.push((format!("{base}/libs/{lk}"), k.clone()));
+                }
+            }
+        }
+    }
+    for (legacy_id, k) in candidates {
+        if let Some(src) = remote.get(&k)? {
+            if src.body == o.body {
+                reencrypt_legacy_manifest(remote, vk, vault_id, &legacy_id, &src.body, engine_sync_id)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// First v2 sync against a bucket that only has v0.1.x objects: copy legacy per-library
@@ -558,13 +646,11 @@ fn migrate_legacy(
             }
             None => uuid::Uuid::now_v7().to_string(),
         };
-        for suffix in suffixes {
-            if suffix == "lib.json" {
-                continue;
-            }
-            let src = format!("v1/{base}/libs/{legacy_key}/{suffix}");
-            let dst = format!("v1/{base}/spaces/{space_id}/{suffix}");
-            copy_remote_object(remote, &src, &dst)?;
+        let legacy_sync_id = format!("{base}/libs/{legacy_key}");
+        let legacy_manifest_key = format!("v1/{legacy_sync_id}/manifest.bin");
+        if let Some(obj) = remote.get(&legacy_manifest_key)? {
+            let new_sync_id = format!("{base}/spaces/{space_id}");
+            reencrypt_legacy_manifest(remote, vk, &hdr.vault_id, &legacy_sync_id, &obj.body, &new_sync_id)?;
         }
         let (hide, hint_path, order) = match matched_pos {
             Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
@@ -592,12 +678,10 @@ fn migrate_legacy(
             }
             None => uuid::Uuid::now_v7().to_string(),
         };
-        for rel in &rels {
-            if rel == "manifest.bin" || rel.starts_with("blobs/") {
-                let src = format!("v1/{base}/{rel}");
-                let dst = format!("v1/{base}/spaces/{space_id}/{rel}");
-                copy_remote_object(remote, &src, &dst)?;
-            }
+        let legacy_manifest_key = format!("v1/{base}/manifest.bin");
+        if let Some(obj) = remote.get(&legacy_manifest_key)? {
+            let new_sync_id = format!("{base}/spaces/{space_id}");
+            reencrypt_legacy_manifest(remote, vk, &hdr.vault_id, base, &obj.body, &new_sync_id)?;
         }
         let (hide, hint_path, order) = match matched_pos {
             Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
@@ -741,6 +825,10 @@ fn run_all_round_inner(
         let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
         let engine_sync_id = format!("{base}/spaces/{sid}");
         let state_dir = crate::store::app_conf_dir(root).join("sync").join(&base).join("spaces").join(sid);
+        // Repair a space whose manifest was copied by the old migration without re-encrypting.
+        if let Ok(true) = repair_space_manifest(remote.as_ref(), &vk, &hdr.vault_id, &base, &engine_sync_id) {
+            rep.logs.push(format!("修复 {} 的 manifest 加密绑定", lib.name));
+        }
         match sync_once_worker(c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
             Ok((outcome, changed)) => {
                 if let RoundSummary::Synced(st) = &outcome {
