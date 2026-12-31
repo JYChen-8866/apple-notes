@@ -63,7 +63,12 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         // 文档内查找 / 查找和替换 (⌘F / ⇧⌘H): leaf-editor's own find box over the page.
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::FindInDoc, window, cx| this.find_in_doc(false, window, cx)))
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::ReplaceInDoc, window, cx| this.find_in_doc(true, window, cx)))
-        .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::ToggleAi, window, cx| this.toggle_ai(window, cx)));
+        .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::ToggleAi, window, cx| this.toggle_ai(window, cx)))
+        .on_key_down(cx.listener(|this: &mut NotesApp, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key == "escape" && this.escape_top(window, cx) {
+                cx.stop_propagation();
+            }
+        }));
     // The note list's edge drag: the column follows the pointer across the window.
     let weak = cx.entity().downgrade();
     root = root.on_drag_move::<ListResize>(move |ev: &DragMoveEvent<ListResize>, window, cx: &mut App| {

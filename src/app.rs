@@ -587,7 +587,7 @@ impl NotesApp {
         .detach();
 
         let ai_cfg = AiConfig::load(&store.root);
-        let ai_input = cx.new(|cx| InputState::new(window, cx).placeholder("给 AI 下达指令…").clean_on_escape());
+        let ai_input = cx.new(|cx| InputState::new(window, cx).placeholder("给 AI 下达指令…"));
         cx.subscribe_in(&ai_input, window, |this: &mut NotesApp, _input, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.ai_send(window, cx),
             InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -2464,6 +2464,64 @@ impl NotesApp {
         );
         self.editor = Some(editor);
         self._editor_sub = Some(sub);
+    }
+
+    /// Esc: close the topmost overlay — dialogs, menus/popovers, AI panel, run panel.
+    /// Returns true when something was closed.
+    pub fn escape_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.new_lib.is_some() {
+            self.close_new_lib_dialog(window, cx);
+            return true;
+        }
+        if self.delete_lib_confirm.is_some() {
+            self.cancel_delete_library(cx);
+            return true;
+        }
+        if self.new_folder.is_some() {
+            self.close_new_folder_dialog(cx);
+            return true;
+        }
+        if self.search_dlg.is_some() {
+            self.close_search_dialog(window, cx);
+            return true;
+        }
+        if self.lib_menu.is_some() {
+            self.lib_menu_close(cx);
+            return true;
+        }
+        if self.ctx_menu.is_some() {
+            self.ctx_menu = None;
+            cx.notify();
+            return true;
+        }
+        if self.note_menu.is_some() {
+            self.note_menu_close(cx);
+            return true;
+        }
+        if self.popover.is_some() {
+            self.popover = None;
+            cx.notify();
+            return true;
+        }
+        if self.menu.is_some() {
+            self.menu = None;
+            cx.notify();
+            return true;
+        }
+        if self.ai_open {
+            self.close_ai(cx);
+            return true;
+        }
+        if self.run_panel.is_some() {
+            self.close_run(cx);
+            return true;
+        }
+        if self.search_open {
+            self.search_open = false;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /* ─────────────────────────── 代码运行 (remote runner) ─────────────────────────── */
