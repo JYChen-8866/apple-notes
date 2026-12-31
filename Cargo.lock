@@ -4442,6 +4442,7 @@ dependencies = [
  "url",
  "uuid",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4501,6 +4502,7 @@ dependencies = [
  "uuid",
  "vello_cpu",
  "web-time",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -4572,6 +4574,7 @@ dependencies = [
  "uuid",
  "vello_cpu",
  "web-time",
+ "windows 0.61.3",
 ]
 
 [[package]]
