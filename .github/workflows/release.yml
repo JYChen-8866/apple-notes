@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -31,25 +31,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set up MSVC developer environment (rc.exe)
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Build (Windows x64)
+      - name: Install Inno Setup
         shell: pwsh
-        run: |
-          cargo build --release
-      - name: Package (Windows x64)
+        run: choco install innosetup -y --no-progress
+      - name: Build & package (Windows x64: portable zip + installer)
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/AppleNotes-Windows-x64 | Out-Null
-          Copy-Item target/release/apple-notes.exe dist/AppleNotes-Windows-x64/apple-notes.exe
-          @"
-          Apple Notes (备忘录) — Windows x64
-          Run apple-notes.exe. Notes are plain .md files; the default library is under Documents/Apple Notes 原型库.
-          AI 助手 config lives in <library>/.conf/ai.json (provider / base_url / model / api_key).
-          "@ | Set-Content -Encoding UTF8 dist/AppleNotes-Windows-x64/README.txt
-          Compress-Archive -Path dist/AppleNotes-Windows-x64 -DestinationPath dist/AppleNotes-Windows-x64.zip -Force
+        run: ./packaging/package-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/AppleNotes-Windows-x64.zip
+          path: |
+            dist/AppleNotes-Windows-x64.zip
+            dist/AppleNotes-Setup-*-x64.exe
 
   release:
     needs: [macos, windows]
@@ -71,22 +64,30 @@ jobs:
           body: |
             ## Apple Notes 原型 ${{ inputs.tag }}
 
-            基于 gpui-kit + leaf-editor 的 Apple Notes 风格 Markdown 备忘录应用（macOS / iOS 源码）。
+            基于 gpui-kit + leaf-editor 的 Apple Notes 风格 Markdown 备忘录应用（macOS / Windows）。
 
             ### 下载
-            - **macOS (Apple Silicon)**：`AppleNotes-macOS-arm64.dmg` 或 `AppleNotes-macOS-arm64.zip`（解压后打开 `AppleNotes.app`；未公证，首次打开请右键 → 打开，或在「系统设置 › 隐私与安全性」里允许）。
-            - **Windows x64**：`AppleNotes-Windows-x64.zip`，解压后运行 `apple-notes.exe`。
+            - **macOS (Apple Silicon)**：`AppleNotes-macOS-arm64.dmg`（打开后把 Apple Notes 拖进「应用程序」；未公证，首次打开请右键 → 打开，或在「系统设置 › 隐私与安全性」里允许）或 `AppleNotes-macOS-arm64.zip`。
+            - **Windows x64**：`AppleNotes-Setup-*-x64.exe`（安装版，带开始菜单 / 桌面快捷方式）或 `AppleNotes-Windows-x64.zip`（免安装，解压后运行 `apple-notes.exe`）。
             - iOS 版需从源码用 `ios/run-sim.sh` 构建。
 
+            ### 更新内容
+            - 新建文档库是空文档库（无默认文件夹），右键文档库标题或文件夹即可「新建文件夹」；每个文档库的文件夹都显示在对应标题下，支持排序 / 分组 / 删除 / 移动。
+            - 删除文件夹会记下来源库，回收站恢复时回到原文档库；删除 iCloud 文档库后目录真正移除，不再自动重建。
+            - 修复「iCloud全部」与「备忘录」显示相同内容；删除「备忘录 / 快速备忘录」文件夹后侧边栏行随之隐藏。
+            - 新的应用图标（圆角 + 阴影）、macOS 安装窗口背景与 Windows 安装程序。
+            - 此前：AI 助手 V2、分享、速记窗口（⌥Space）、远程代码运行、多选批量操作、字体与表情外观设置、表格列宽记忆等。
+
             ### 功能
-            - 三栏备忘录界面：快速备忘录、iCloud / QQ / 自建文档库、智能文件夹、标签、置顶、搜索。
+            - 三栏备忘录界面：快速备忘录、iCloud / 自建文档库、智能文件夹、标签、置顶、搜索。
             - 纯 Markdown 文件存储，文档库目录即文件夹；支持 iCloud 云盘同步。
-            - 应用级设置收在隐藏的 `.conf/`（settings / layout / libraries / ai）。
-            - AI 助手（V2 纯 Rust harness）：工具栏 intelegence 图标弹出快捷菜单（校对 / 改写 / 友好 / 正式 / 简洁 / 摘要 / 要点 / 列表 / 表格 / 创作…），Anthropic / OpenAI 兼容流式接口，笔记工具调用，写入前审批，⌘Z 一步撤销。
-            - 分享：系统分享面板分享当前笔记 `.md` 或整个文档库文件夹（macOS NSSharingServicePicker），支持访达中显示。
-            - 最近删除（区分文件 / 文件夹）、宽度可拖拽的第二栏、设置页（外观 / 编辑 / 文档库 / AI 助手 / 快捷键 / 关于）。
+            - 应用级设置收在隐藏的 `.conf/`（settings / layout / libraries / ai / runner）。
+            - AI 助手（纯 Rust harness）：工具栏 AI 图标快捷菜单（校对 / 改写 / 友好 / 正式 / 简洁 / 摘要 / 要点 / 列表 / 表格 / 创作…），Anthropic / OpenAI 兼容流式接口，笔记工具调用，写入前审批，⌘Z 一步撤销。
+            - 分享：系统分享面板分享当前笔记 `.md` 或整个文档库文件夹，支持访达中显示。
+            - 最近删除（区分文件 / 文件夹）、宽度可拖拽的第二栏、设置页（外观 / 编辑 / 文档库 / AI 助手 / 代码运行 / 快捷键 / 关于）。
           files: |
             artifacts/AppleNotes-macOS-arm64.zip
             artifacts/AppleNotes-macOS-arm64.dmg
             artifacts/AppleNotes-Windows-x64.zip
+            artifacts/AppleNotes-Setup-*-x64.exe
           fail_on_unmatched_files: true
