@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.5)"
+        description: "Release tag (e.g. v0.1.6)"
         required: true
-        default: "v0.1.5"
+        default: "v0.1.6"
 
 permissions:
   contents: write
@@ -72,6 +72,10 @@ jobs:
             - iOS 版需从源码用 `ios/run-sim.sh` 构建。
 
             ### 更新内容
+            - 云同步（S3 兼容存储，端到端加密）：纯 Rust `notes-sync` 引擎 + 设置 › S3 同步；Argon2id + XChaCha20-Poly1305，三路自动合并、无冲突弹窗，`If-Match` 条件写 + 崩溃恢复事务；Secret Key / 口令存系统钥匙串，支持恢复码与 Sync ID 跨设备恢复。
+            - Windows 快捷键修复：leaf-ui 的 PC 键位映射此前在非 macOS 上全部被丢弃，现已恢复（Enter / Backspace / Delete / Ctrl+C/V / Ctrl+Z 等全部生效）；补充 Windows IME 处理。
+            - release 构建启用最高优化（opt-level 3、fat LTO、codegen-units 1、panic abort、strip）。
+            - 设置 › AI 助手 / 代码运行 / S3 同步 的密钥字段改为密码框（圆点掩码 + 眼睛切换）。
             - 新建文档库是空文档库（无默认文件夹），右键文档库标题或文件夹即可「新建文件夹」；每个文档库的文件夹都显示在对应标题下，支持排序 / 分组 / 删除 / 移动。
             - 删除文件夹会记下来源库，回收站恢复时回到原文档库；删除 iCloud 文档库后目录真正移除，不再自动重建。
             - 修复「iCloud全部」与「备忘录」显示相同内容；删除「备忘录 / 快速备忘录」文件夹后侧边栏行随之隐藏。

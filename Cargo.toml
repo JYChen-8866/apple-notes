@@ -18,12 +18,13 @@ members = [
     "crates/leaf-editor",
     "crates/leaf-board",
     "crates/leaf-sheet",
+    "crates/notes-sync",
     "runner",
 ]
 exclude = ["vendor/gpui_platform_apple", "vendor/pele-rs"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 publish = false
 
@@ -43,6 +44,9 @@ serde.workspace = true
 serde_json = "1"
 chrono.workspace = true
 leaf-editor = { path = "crates/leaf-editor" }
+notes-sync = { path = "crates/notes-sync" }
+keyring = "4"
+uuid = { version = "1", features = ["v7"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

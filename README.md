@@ -8,6 +8,28 @@
 - **Windows x64**: `packaging/package-windows.sh` — 在 macOS 上用 `cargo xwin`（`rustup target add x86_64-pc-windows-msvc` + `cargo install cargo-xwin`）交叉编译 MSVC 版，输出 `dist/AppleNotes-Windows-x64.zip`（含 `apple-notes.exe` 与说明）。
 - 两个平台的包都挂在 GitHub Releases；`dist/` 不提交到仓库。
 
+## S3 同步（notes-sync）
+
+`crates/notes-sync` 是一个独立的同步引擎（纯 Rust，无 GPUI 依赖）：把文档库的 `.md` 与
+`assets/` 端到端加密后同步到 S3 兼容存储（AWS S3 / Cloudflare R2 / 缤纷云 / B2 / MinIO），
+应用里：设置 › 同步 配置 endpoint / region / bucket / prefix / AccessKey / SecretKey / 口令。
+
+- 端到端加密：Argon2id 派生 KEK 包裹随机 VEK；manifest 与 blob 均为 XChaCha20-Poly1305 密文
+  （AAD 绑定 vault_id + sync_id），远端看不到文件名与内容。
+- 合并：`merge_note` 做三路自动合并（frontmatter 按 key、Markdown 按块/句、冲突 hunk 词级细化），
+  重叠冲突按确定性内容 hash 裁决，落败版本写进 `history`；永不弹出冲突对话框。
+- 提交：单 `manifest.bin` + `If-Match` 条件写（CAS）；blob 内容寻址不可变；崩溃安全用
+  `commit-intent.json` + `apply-journal.json` + staging 事务恢复（见 `docs/s3-sync-implementation.md`）。
+- 配置在 `.conf/sync.json`（endpoint/region/bucket/prefix/access key/sync_id）；Secret Key 与口令存系统钥匙串（Keychain / Credential Manager），恢复码只会在内存中用于解锁。同步对象为 iCloud 文档库。
+
+```sh
+cargo test -p notes-sync                      # 单元测试 + 多设备/崩溃注入模拟器
+cargo run -p notes-sync --example probe       # 真实 S3 条件写探测（读 S3_ENDPOINT/REGION/BUCKET/... 环境变量）
+cargo run -p notes-sync --example merge_demo -- base.md local.md remote.md
+S3_ENDPOINT=… S3_REGION=… S3_BUCKET=… S3_ACCESS_KEY=… S3_SECRET_KEY=… \
+  cargo run -p notes-sync --example s3_smoke   # 真实桶两设备端到端冒烟（会在 prefix 下留下测试对象）
+```
+
 ## 目录结构
 
 根目录就是应用本身（package / binary `apple-notes`，`src/` 在根下），依赖的编辑器组件库放在 `crates/`，补丁依赖放在 `vendor/`：

@@ -18,6 +18,7 @@ mod quick_note;
 mod runner;
 mod share;
 mod store;
+mod sync;
 mod theme;
 mod ui;
 

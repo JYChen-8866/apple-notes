@@ -2575,6 +2575,7 @@ fn settings_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesAp
         SettingsPage::Library => set_page_library(this, window, cx),
         SettingsPage::Ai => set_page_ai(this, window, cx),
         SettingsPage::Runner => set_page_runner(this, window, cx),
+        SettingsPage::Sync => set_page_sync(this, window, cx),
         SettingsPage::Shortcuts => set_page_shortcuts(this, cx),
         SettingsPage::About => set_page_about(this),
     };
@@ -4870,6 +4871,153 @@ fn set_page_runner(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesA
             )],
         ))
         .into_any_element()
+}
+
+fn set_page_sync(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let cfg = this.sync.config();
+    let enabled = cfg.enabled;
+    let missing = cfg.missing();
+    let status = this.sync.status.clone();
+    let status_text = status.label();
+    let status_color = match &status {
+        crate::sync::SyncStatus::Error(_) => 0xC0392B,
+        crate::sync::SyncStatus::Syncing => 0xFAAB1F,
+        _ => 0x6E6E73,
+    };
+    let f_ep = input_focused(&this.sync_endpoint_input, window, cx);
+    let f_rg = input_focused(&this.sync_region_input, window, cx);
+    let f_bk = input_focused(&this.sync_bucket_input, window, cx);
+    let f_pf = input_focused(&this.sync_prefix_input, window, cx);
+    let f_ak = input_focused(&this.sync_access_input, window, cx);
+    let f_sk = input_focused(&this.sync_secret_input, window, cx);
+    let f_pp = input_focused(&this.sync_pass_input, window, cx);
+    let f_sid = input_focused(&this.sync_id_input, window, cx);
+    let f_rcv = input_focused(&this.sync_recovery_input, window, cx);
+
+    let status_ctrl = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .child(div().ui(13.0, 500.0).text_color(c(status_color)).child(status_text))
+        .child(
+            set_button("sync-now", "立即同步", enabled, true)
+                .when(enabled, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.sync_now();
+                    cx.notify();
+                }))),
+        )
+        .child(
+            set_button("sync-probe", "测试连接", enabled, false)
+                .when(enabled, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.sync_probe();
+                    cx.notify();
+                }))),
+        )
+        .child(
+            set_button("sync-recovery", "显示恢复码", enabled, false)
+                .when(enabled, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.sync.show_recovery();
+                    cx.notify();
+                }))),
+        );
+
+    let hint = if missing.is_empty() {
+        format!("远端目录：v1/{}；本地同步文档库：{}（请把同一组 endpoint / bucket / prefix / sync_id / 口令 填到另一台设备）", cfg.sync_id, cfg.library_id)
+    } else {
+        format!("缺少配置：{}", missing.join("、"))
+    };
+    // Local library selector: one button per sidebar library.
+    let mut lib_ctrl = div().flex().flex_none().items_center().gap(px(6.));
+    for (li, lib) in this.libraries.iter().enumerate() {
+        let selected = lib.id == cfg.library_id;
+        let id_for_click = lib.id.clone();
+        lib_ctrl = lib_ctrl.child(
+            set_button("sync-lib-route", &lib.name, true, selected)
+                .id(("sync-lib", li))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if this.sync.config().library_id != id_for_click {
+                        // A different library gets a fresh remote id + state dir; paste the other
+                        // device's Sync ID afterwards to restore/share.
+                        let new_id = uuid::Uuid::now_v7().to_string();
+                        let id2 = id_for_click.clone();
+                        this.sync.update(|c| {
+                            c.library_id = id2;
+                            c.sync_id = new_id.clone();
+                        });
+                        let shown = new_id.clone();
+                        this.sync_id_input.update(cx, |s, cx| s.set_value(shown, window, cx));
+                        this.sync_now();
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+
+    let rows = vec![
+        set_row(
+            "启用 S3 同步",
+            Some("把所选文档库的 .md 与 assets 端到端加密后同步到 S3 兼容存储（AWS S3 / R2 / 缤纷云 / B2 / MinIO）。与 iCloud 云盘二选一，不要同时开启。".to_string()),
+            set_switch("sync-enabled", enabled).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                let on = !this.sync.config().enabled;
+                this.sync.update(|c| c.enabled = on);
+                if on {
+                    this.sync_now();
+                }
+                cx.notify();
+            })),
+        ),
+        set_row("同步哪个文档库", Some("只同步选中的本地文档库（文件夹）；每个库把 remote 的 sync_id 当作独立远端库，建议不同库用不同 sync_id".to_string()), lib_ctrl),
+        set_row("Endpoint", Some("例如 https://s3.bitiful.net 或 https://<account>.r2.cloudflarestorage.com".to_string()), ai_set_field("sync-endpoint", &this.sync_endpoint_input, f_ep, 260.)),
+        set_row("Region", Some("例如 cn-east-1、auto（R2）、us-east-1".to_string()), ai_set_field("sync-region", &this.sync_region_input, f_rg, 260.)),
+        set_row("Bucket", Some("存储桶名称".to_string()), ai_set_field("sync-bucket", &this.sync_bucket_input, f_bk, 260.)),
+        set_row("前缀", Some("可选：桶内路径前缀，留空为桶根".to_string()), ai_set_field("sync-prefix", &this.sync_prefix_input, f_pf, 260.)),
+        set_row("Access Key", Some("建议只授予该前缀 Get/Put 权限的子账号密钥".to_string()), ai_set_field("sync-access", &this.sync_access_input, f_ak, 260.)),
+        set_row("Secret Key", Some("保存在系统钥匙串（Keychain / Credential Manager），不写入 .conf/sync.json".to_string()), ai_secret_field("sync-secret", &this.sync_secret_input, f_sk, 260.)),
+        set_row("口令", Some("端到端加密口令，保存在系统钥匙串、不会上传；请牢记并保存恢复码（丢失无法找回）".to_string()), ai_secret_field("sync-pass", &this.sync_pass_input, f_pp, 260.)),
+        set_row("恢复码（可选）", Some("忘记口令或换设备时填恢复码代替口令；只在本次运行内存中使用，不落盘".to_string()), ai_secret_field("sync-recovery", &this.sync_recovery_input, f_rcv, 260.)),
+        set_row("Sync ID", Some("远端库 ID（自动生成）；换设备/从远端恢复时，填另一台设备这里显示的同一个值，再点「立即同步」".to_string()), ai_set_field("sync-id", &this.sync_id_input, f_sid, 260.)),
+        set_row("状态", Some(hint), status_ctrl),
+    ];
+    let mut rows = rows;
+    if let Some(code) = &this.sync.recovery_code {
+        rows.push(set_row(
+            "恢复码",
+            Some("离线保存：忘记口令或换设备时用它解锁同一份 vault（等同密钥，切勿外泄）".to_string()),
+            div().flex_none().ui(12.0, 500.0).text_color(c(0x1D1D1D)).child(code.clone()),
+        ));
+    }
+    let logs: Vec<AnyElement> = this
+        .sync
+        .last_log
+        .iter()
+        .rev()
+        .take(10)
+        .map(|l| set_row("日志", None, div().ui(12.0, 400.0).text_color(c(SET_MUTED)).child(l.clone())))
+        .collect();
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(32.))
+        .child(set_group("set-group-sync", Some("S3 同步（端到端加密）"), rows));
+    if !logs.is_empty() {
+        col = col.child(set_group("set-group-sync-log", Some("最近同步记录"), logs));
+    }
+    col.child(set_group(
+        "set-group-sync-about",
+        None,
+        vec![set_row(
+            "说明",
+            Some("同步是端到端加密的：远端只有密文、没有文件名。多设备编辑同一篇笔记会自动三路合并，冲突按确定性规则取舍并把落败版本存入历史；不会弹出冲突对话框。首次启用会生成 vault.json 与 sync_id；换设备时填写同一组配置与口令即可。".to_string()),
+            set_button("sync-reset", "重新初始化远端", true, false)
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.sync_reset_remote();
+                    cx.notify();
+                })),
+        )],
+    ))
+    .into_any_element()
 }
 
 /* ═══════════════════════════ AI 助手 panel ═══════════════════════════ */

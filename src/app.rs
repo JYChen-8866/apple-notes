@@ -333,12 +333,13 @@ pub enum SettingsPage {
     Library,
     Ai,
     Runner,
+    Sync,
     Shortcuts,
     About,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 7] = [SettingsPage::Appearance, SettingsPage::Editing, SettingsPage::Library, SettingsPage::Ai, SettingsPage::Runner, SettingsPage::Shortcuts, SettingsPage::About];
+    pub const ALL: [SettingsPage; 8] = [SettingsPage::Appearance, SettingsPage::Editing, SettingsPage::Library, SettingsPage::Ai, SettingsPage::Runner, SettingsPage::Sync, SettingsPage::Shortcuts, SettingsPage::About];
     pub fn title(self) -> &'static str {
         match self {
             SettingsPage::Appearance => "外观",
@@ -346,6 +347,7 @@ impl SettingsPage {
             SettingsPage::Library => "文档库",
             SettingsPage::Ai => "AI 助手",
             SettingsPage::Runner => "代码运行",
+            SettingsPage::Sync => "同步",
             SettingsPage::Shortcuts => "快捷键",
             SettingsPage::About => "关于",
         }
@@ -357,6 +359,7 @@ impl SettingsPage {
             SettingsPage::Library => crate::icons::FOLDER,
             SettingsPage::Ai => crate::icons::PEN,
             SettingsPage::Runner => crate::icons::SET_CODE,
+            SettingsPage::Sync => crate::icons::FOLDER,
             SettingsPage::Shortcuts => crate::icons::SET_SHORTCUTS,
             SettingsPage::About => crate::icons::SET_ABOUT,
         }
@@ -543,6 +546,18 @@ pub struct NotesApp {
     run_rx: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<RunEvent>>>>,
     run_cancel: Arc<AtomicBool>,
     run_task: Option<Task<()>>,
+    /// S3 同步 (notes-sync worker + config `sync.json`).
+    pub sync: crate::sync::SyncController,
+    pub sync_endpoint_input: Entity<InputState>,
+    pub sync_region_input: Entity<InputState>,
+    pub sync_bucket_input: Entity<InputState>,
+    pub sync_prefix_input: Entity<InputState>,
+    pub sync_access_input: Entity<InputState>,
+    pub sync_secret_input: Entity<InputState>,
+    pub sync_pass_input: Entity<InputState>,
+    pub sync_id_input: Entity<InputState>,
+    pub sync_recovery_input: Entity<InputState>,
+    sync_task: Option<Task<()>>,
     /// The list column's scrollbar: auto-hide fade + thumb grab while dragged.
     pub list_bar: std::rc::Rc<ui::ListBar>,
     /// Where each month group's header really sits in the scrolled list content (measured while
@@ -707,6 +722,103 @@ impl NotesApp {
         })
         .detach();
 
+        // ── S3 同步: worker + config inputs (iCloud 文档库) ──
+        let sync_cfg = crate::sync::SyncConfig::load(&store.root);
+        let mut sync = crate::sync::SyncController::new(sync_cfg.clone(), store.root.clone());
+        if sync_cfg.sync_id.is_empty() {
+            sync.update(|c| { if c.sync_id.is_empty() { c.sync_id = uuid::Uuid::now_v7().to_string(); } });
+        }
+        let mk_sync_input = |window: &mut Window, cx: &mut Context<NotesApp>, value: &str, ph: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph).clean_on_escape().default_value(value.to_string()))
+        };
+        // Secrets (S3 secret key, vault passphrase, recovery code) are password fields.
+        let mk_sync_secret = |window: &mut Window, cx: &mut Context<NotesApp>, value: &str, ph: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph).clean_on_escape().masked(true).default_value(value.to_string()))
+        };
+        let sync_endpoint_input = mk_sync_input(window, cx, &sync_cfg.endpoint, "例如 https://s3.bitiful.net");
+        {
+            let sync_ref = &sync;
+            let _ = sync_ref;
+        }
+        let sync_region_input = mk_sync_input(window, cx, &sync_cfg.region, "例如 cn-east-1 / auto");
+        let sync_bucket_input = mk_sync_input(window, cx, &sync_cfg.bucket, "Bucket 名称");
+        let sync_prefix_input = mk_sync_input(window, cx, &sync_cfg.prefix, "前缀（可留空）");
+        let sync_access_input = mk_sync_input(window, cx, &sync_cfg.access_key, "Access Key ID");
+        let sync_secret_input = mk_sync_secret(window, cx, &sync_cfg.secret_key, "Secret Access Key");
+        let sync_pass_input = mk_sync_secret(window, cx, &sync_cfg.passphrase, "端到端加密口令");
+        let sync_id_val = sync.config().sync_id;
+        let sync_id_input = mk_sync_input(window, cx, &sync_id_val, "sync_id（换设备时填另一台设备的）");
+        let sync_recovery_input = mk_sync_secret(window, cx, "", "恢复码（忘记口令/新设备时填写，仅内存使用）");
+        macro_rules! sync_sub {
+            ($input:ident, $field:ident) => {{
+                cx.subscribe_in(&$input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                    if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                        let v = input.read(cx).value().trim().to_string();
+                        if this.sync.config().$field != v {
+                            this.sync.update(|c| c.$field = v.clone());
+                        }
+                    }
+                    cx.notify();
+                })
+                .detach();
+            }};
+        }
+        sync_sub!(sync_endpoint_input, endpoint);
+        sync_sub!(sync_region_input, region);
+        sync_sub!(sync_bucket_input, bucket);
+        sync_sub!(sync_prefix_input, prefix);
+        sync_sub!(sync_access_input, access_key);
+        {
+            // Secrets are persisted to the OS keychain on blur only (avoids a keychain write per keystroke).
+            cx.subscribe_in(&sync_secret_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Blur) {
+                    let v = input.read(cx).value().trim().to_string();
+                    if this.sync.config().secret_key != v {
+                        this.sync.update(|c| c.secret_key = v.clone());
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+        {
+            cx.subscribe_in(&sync_id_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                    let v = input.read(cx).value().trim().to_string();
+                    if this.sync.config().sync_id != v {
+                        this.sync.update(|c| c.sync_id = v.clone());
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+        {
+            cx.subscribe_in(&sync_recovery_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                    let v = input.read(cx).value().trim().to_string();
+                    if this.sync.config().recovery_code != v {
+                        this.sync.update(|c| c.recovery_code = v.clone());
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+        {
+            // passphrase is not trimmed (spaces are legal in a passphrase)
+            cx.subscribe_in(&sync_pass_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Blur) {
+                    let v = input.read(cx).value().to_string();
+                    if this.sync.config().passphrase != v {
+                        this.sync.update(|c| c.passphrase = v.clone());
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+
         let qnote_img = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../assets/qnote.png").to_vec(),
@@ -803,6 +915,17 @@ impl NotesApp {
             run_rx: None,
             run_cancel: Arc::new(AtomicBool::new(false)),
             run_task: None,
+            sync,
+            sync_endpoint_input,
+            sync_region_input,
+            sync_bucket_input,
+            sync_prefix_input,
+            sync_access_input,
+            sync_secret_input,
+            sync_pass_input,
+            sync_id_input,
+            sync_recovery_input,
+            sync_task: None,
             list_bar: std::rc::Rc::new(ui::ListBar::default()),
             list_tops: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             qnote_img,
@@ -826,7 +949,100 @@ impl NotesApp {
                 break;
             }
         }));
+        // S3 同步: drain worker events (status + reload) and run an initial round when enabled.
+        app.sync_task = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            if this.update_in(cx, |this, window, cx| this.poll_sync(window, cx)).is_err() {
+                break;
+            }
+        }));
+        if app.sync.config().enabled {
+            app.sync_now();
+        }
         app
+    }
+
+    /* ─────────────────────────── S3 sync ─────────────────────────── */
+
+    fn sync_overrides(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut m = std::collections::BTreeMap::new();
+        for n in &self.notes {
+            if n.dirty || self.pending_save.as_deref() == Some(n.id.as_str()) {
+                m.insert(n.id.clone(), crate::store::compose_file(&n.yaml, &n.body).into_bytes());
+            }
+        }
+        m
+    }
+
+    /// Trigger a sync round now (current dirty buffer included as overrides).
+    pub fn sync_now(&self) {
+        if self.sync.config().enabled {
+            self.sync.wake(self.sync_overrides(), self.editor_note.clone());
+        }
+    }
+
+    pub fn sync_probe(&self) {
+        self.sync.probe();
+    }
+
+    pub fn sync_reset_remote(&self) {
+        self.sync.reset_remote();
+    }
+
+    fn poll_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(info) = self.sync.poll() {
+            self.apply_sync_reload(info, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Handle a finished round: if the user typed while the worker was running, rebase that newer
+    /// buffer over the merged disk content (spec §9.4) instead of throwing it away; then reload
+    /// the library from disk and release the worker's gate.
+    fn apply_sync_reload(&mut self, info: crate::sync::ReloadInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_id = self
+            .pending_save
+            .clone()
+            .or_else(|| self.notes.iter().find(|n| n.dirty).map(|n| n.id.clone()));
+        let mut rebased = false;
+        if let Some(id) = dirty_id {
+            if let Some(idx) = self.notes.iter().position(|n| n.id == id) {
+                let note = self.notes[idx].clone();
+                let current = crate::store::compose_file(&note.yaml, &note.body).into_bytes();
+                let base = info
+                    .overrides_used
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| if self.editor_note.as_deref() == Some(id.as_str()) { info.focus_before.clone() } else { None });
+                if let Some(base) = base {
+                    if current != base {
+                        let disk_after = std::fs::read(self.store.disk(&id)).ok();
+                        match disk_after {
+                            Some(m) if m != current => {
+                                let res = notes_sync::merge_note(Some(&base), &current, &m);
+                                let _ = notes_sync::state::atomic_write(&self.store.disk(&id), &res.text);
+                                rebased = true;
+                            }
+                            None => {
+                                // Remotely deleted (or renamed): keep the newer local typing as a
+                                // local edit at this path so the next round can resurrect it.
+                                let _ = notes_sync::state::atomic_write(&self.store.disk(&id), &current);
+                                rebased = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_save = None;
+        self.save_task = None;
+        self.reload_from_disk(window, cx);
+        info.acknowledge();
+        if rebased {
+            // Push the rebased delta on top of the merged base.
+            self.sync_now();
+        }
     }
 
     /* ─────────────────────────── views ─────────────────────────── */
@@ -983,6 +1199,11 @@ impl NotesApp {
 
     /// Write the pending edit now (if any) and follow a file rename caused by a title change.
     pub fn flush_save(&mut self, cx: &mut Context<Self>) {
+        // Defer writes while the sync worker owns the library files; pending_save stays queued
+        // and poll_disk / the next edit retries once the gate opens.
+        if self.sync.is_busy() {
+            return;
+        }
         let Some(id) = self.pending_save.take() else { return };
         let Some(idx) = self.notes.iter().position(|n| n.id == id) else { return };
         let note = self.notes[idx].clone();
@@ -990,6 +1211,7 @@ impl NotesApp {
             match self.store.save(&note) {
                 Ok(new_id) => {
                     if new_id != self.notes[idx].id {
+                        self.sync.notify_rename(&self.notes[idx].id, &new_id);
                         self.notes[idx].id = new_id.clone();
                         self.notes[idx].title = data::display_title(&self.notes[idx].dir, &file_stem(&new_id));
                         if self.selected.as_deref() == Some(id.as_str()) {
@@ -1021,11 +1243,15 @@ impl NotesApp {
             }
         }
         self.fp = self.store.fingerprint();
+        self.sync_now();
         cx.notify();
     }
 
     /// Periodic look at the library: changes made outside the app reload the notes.
     fn poll_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.is_busy() {
+            return;
+        }
         if self.pending_save.is_some() {
             self.flush_save(cx);
         }
@@ -1034,6 +1260,7 @@ impl NotesApp {
             return;
         }
         self.reload_from_disk(window, cx);
+        self.sync_now();
     }
 
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1631,6 +1858,7 @@ impl NotesApp {
             let note = self.notes[idx].clone();
             if let Ok(new_id) = self.store.move_note(&note, dir) {
                 if new_id != self.notes[idx].id {
+                    self.sync.notify_rename(&sid, &new_id);
                     self.notes[idx].id = new_id.clone();
                     self.notes[idx].dir = dir.to_string();
                     if let Some(pi) = self.pinned.iter().position(|p| p == &sid) {
