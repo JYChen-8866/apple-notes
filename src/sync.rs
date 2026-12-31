@@ -1,11 +1,12 @@
-//! S3 sync bridge (spec §9.2): config persistence, worker thread and the UI-side event queue.
+//! S3 sync bridge (design: docs/all-space-sync.md + docs/s3-sync-implementation.md §9.2).
 //!
-//! The heavy lifting lives in the `notes-sync` crate (pure Rust, no GPUI). This module owns the
-//! app-side glue: a dedicated worker thread per app, an `mpsc` event channel drained by a GPUI
-//! task, and the flat `sync.json` config (prototype: credentials/passphrase live beside the
-//! config like `ai.json`'s API key; moving them to the OS keychain is TODO).
+//! One encrypted remote **all_space** registry lists every space (library) with a stable
+//! `space_id`; every non-deleted space is synced regardless of `hide`. `locate` paths stay
+//! device-local. The heavy lifting is in the `notes-sync` crate; this module owns the app-side
+//! worker thread, the GPUI event channel and `sync.json` config (Secret Key / passphrase live in
+//! the OS keychain).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -13,11 +14,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use notes_sync::crypto::{open as vault_open, seal as vault_seal, VaultHeader, VaultKey};
+use notes_sync::allspace::{
+    decrypt_allspace, encrypt_allspace, merge_allspace, AllSpace, SpaceKind, SpaceMeta, QUICK_SPACE_ID,
+};
+use notes_sync::crypto::{open as vault_open, VaultHeader, VaultKey};
+use notes_sync::engine::RoundStats;
 use notes_sync::remote::s3::{S3Config, S3Remote};
-use notes_sync::remote::Remote;
+use notes_sync::remote::{PutOutcome, Remote};
 use notes_sync::vault::{open_or_create_vault, probe, recovery_code_for, unlock_with_recovery};
-use notes_sync::Engine;
+use notes_sync::{Engine, SyncError};
 use serde::{Deserialize, Serialize};
 
 pub const SYNC_FILE: &str = "sync.json";
@@ -42,62 +47,15 @@ pub struct SyncConfig {
     /// Vault passphrase: kept in the OS keychain, never written to sync.json.
     #[serde(skip)]
     pub passphrase: String,
-    /// Recovery code (in-memory only, never persisted): alternative way to unlock the vault when
-    /// the passphrase is unknown (new device / forgotten passphrase).
+    /// Recovery code (in-memory only, never persisted): alternative way to unlock the vault.
     #[serde(skip)]
     pub recovery_code: String,
-    /// Per-library remote subdirectory under the prefix (generated once).
+    /// Remote vault subdirectory under the prefix (generated once).
     #[serde(default)]
     pub sync_id: String,
-    /// Local library (sidebar `libraries.json` id) whose folder is synced. Default: iCloud.
-    #[serde(default = "default_library_id")]
+    /// Legacy v0.1.x field (ignored by the v2 all_space model; kept for migration + serde compat).
+    #[serde(default)]
     pub library_id: String,
-}
-
-fn default_library_id() -> String {
-    "icloud".into()
-}
-
-/// Stable remote/state key of a library: built-ins use their id; custom libraries use a hash
-/// of their display name so two devices with a same-named library map to the same remote folder.
-pub fn library_key(lib: &crate::store::Library) -> String {
-    if lib.builtin || lib.is_icloud() {
-        lib.id.clone()
-    } else {
-        format!("lib-{}", &notes_sync::crypto::sha256_hex(lib.name.as_bytes())[..12])
-    }
-}
-
-/// Everything the sidebar shows that holds notes: the root-level 快速备忘录 folder (not an entry in
-/// `libraries.json`) plus every library in `libraries.json` — hidden-from-sidebar ones included,
-/// since hiding only declutters the sidebar and does not opt out of sync.
-pub fn visible_libraries(root: &Path) -> Vec<crate::store::Library> {
-    let store = crate::store::Store { root: root.to_path_buf() };
-    let mut libs: Vec<crate::store::Library> = store.load_libraries().into_iter().collect();
-    if !libs.iter().any(|l| l.id == "quick") {
-        libs.insert(
-            0,
-            crate::store::Library {
-                id: "quick".into(),
-                name: crate::store::QUICK_DIR.into(),
-                dir: crate::store::QUICK_DIR.into(),
-                path: None,
-                builtin: true,
-                hidden: false,
-            },
-        );
-    }
-    libs
-}
-
-/// Paths for one library: (local root, per-library engine sync_id, state dir).
-/// Remote layout: `v1/<base sync_id>/libs/<library_key>/manifest.bin`.
-pub fn library_paths(root: &Path, base_sync_id: &str, lib: &crate::store::Library) -> (PathBuf, String, PathBuf) {
-    let key = library_key(lib);
-    let base = if base_sync_id.trim().is_empty() { "default" } else { base_sync_id.trim() };
-    let engine_sync_id = format!("{base}/libs/{key}");
-    let state_dir = crate::store::app_conf_dir(root).join("sync").join(base).join("libs").join(&key);
-    (lib.disk_root(root), engine_sync_id, state_dir)
 }
 
 const KEYCHAIN_SERVICE: &str = "apple-notes-sync";
@@ -108,7 +66,6 @@ fn kc_get(account: &str) -> Option<String> {
 }
 
 fn kc_set(account: &str, value: &str) {
-    // Avoid redundant keychain writes (and prompts) when the value did not change.
     let current = kc_get(account);
     if current.as_deref() == Some(value) || (current.is_none() && value.is_empty()) {
         return;
@@ -122,14 +79,20 @@ fn kc_set(account: &str, value: &str) {
     }
 }
 
+fn env_secret() -> Option<String> {
+    std::env::var("APPLE_NOTES_SYNC_SECRET_KEY").ok().filter(|s| !s.trim().is_empty())
+}
+fn env_passphrase() -> Option<String> {
+    std::env::var("APPLE_NOTES_SYNC_PASSPHRASE").ok().filter(|s| !s.is_empty())
+}
+
 impl SyncConfig {
     pub fn load(root: &Path) -> Self {
         let path = crate::store::app_conf_dir(root).join(SYNC_FILE);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut cfg: SyncConfig = serde_json::from_str(&text).unwrap_or_default();
-        cfg.secret_key = kc_get("secret_key").unwrap_or_default();
-        cfg.passphrase = kc_get("passphrase").unwrap_or_default();
-        // Migrate legacy plaintext fields (prototype wrote secret/passphrase into sync.json).
+        cfg.secret_key = env_secret().or_else(|| kc_get("secret_key")).unwrap_or_default();
+        cfg.passphrase = env_passphrase().or_else(|| kc_get("passphrase")).unwrap_or_default();
         if cfg.secret_key.is_empty() || cfg.passphrase.is_empty() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 let legacy_sk = v.get("secret_key").and_then(|x| x.as_str()).unwrap_or("");
@@ -156,9 +119,12 @@ impl SyncConfig {
     pub fn save(&self, root: &Path) {
         let dir = crate::store::app_conf_dir(root);
         let _ = std::fs::create_dir_all(&dir);
-        // Secrets go to the OS keychain; sync.json holds only non-sensitive fields.
-        kc_set("secret_key", &self.secret_key);
-        kc_set("passphrase", &self.passphrase);
+        if env_secret().is_none() {
+            kc_set("secret_key", &self.secret_key);
+        }
+        if env_passphrase().is_none() {
+            kc_set("passphrase", &self.passphrase);
+        }
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(dir.join(SYNC_FILE), t);
         }
@@ -175,7 +141,6 @@ impl SyncConfig {
         c
     }
 
-    /// Missing required fields (for UI hints / disabling sync).
     pub fn missing(&self) -> Vec<&'static str> {
         let mut m = Vec::new();
         if self.endpoint.trim().is_empty() {
@@ -235,9 +200,6 @@ impl SyncStatus {
 
 pub type ReloadAck = Arc<(Mutex<bool>, Condvar)>;
 
-/// Context handed to the UI thread when the worker finished a round that changed disk files.
-/// The worker keeps the sync gate busy until `ack` is signalled, so UI autosave cannot write a
-/// stale buffer over the merged files in between.
 #[derive(Clone)]
 pub struct ReloadInfo {
     pub overrides_used: BTreeMap<String, Vec<u8>>,
@@ -257,7 +219,6 @@ impl ReloadInfo {
 #[derive(Clone, Debug)]
 pub enum SyncEvent {
     Status(SyncStatus),
-    /// The round changed files on disk (or recovered a journal): refresh the library view.
     Reload {
         overrides_used: BTreeMap<String, Vec<u8>>,
         focus_before: Option<Vec<u8>>,
@@ -285,8 +246,6 @@ pub struct SyncController {
     pub status: SyncStatus,
     pub last_log: Vec<String>,
     pub recovery_code: Option<String>,
-    /// True while the worker is mutating the library (or waiting for the UI to reload): the UI
-    /// defers its own autosave / disk polling during this window.
     busy: Arc<AtomicBool>,
 }
 
@@ -302,7 +261,7 @@ fn base_sync_id(c: &SyncConfig) -> String {
     }
 }
 
-fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, VaultKey), notes_sync::SyncError> {
+fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, VaultKey), SyncError> {
     if !c.passphrase.is_empty() {
         let (hdr, vk, _etag) = open_or_create_vault(remote, &c.passphrase)?;
         Ok((hdr, vk))
@@ -310,83 +269,569 @@ fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, Vau
         let (hdr, vk, _etag) = unlock_with_recovery(remote, &c.recovery_code)?;
         Ok((hdr, vk))
     } else {
-        Err(notes_sync::SyncError::Vault("未填写口令或恢复码".into()))
+        Err(SyncError::Vault("未填写口令或恢复码".into()))
     }
 }
 
-fn lib_meta_aad(vault_id: &str, engine_sync_id: &str) -> Vec<u8> {
-    format!("lib-meta-v1:{vault_id}:{engine_sync_id}").into_bytes()
+/* ── local all_space state + libraries ── */
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct LocalAllSpaceState {
+    #[serde(default)]
+    snapshot: Option<AllSpace>,
+    #[serde(default)]
+    dismissed: Vec<String>,
+    #[serde(default)]
+    legacy_map: BTreeMap<String, String>,
 }
 
-/// Publish this library's display name (encrypted) so other devices can discover remote
-/// libraries whose local key is just a hash of the name. Best-effort: existing meta wins.
-fn write_lib_meta(remote: &dyn Remote, vault_id: &str, vk: &VaultKey, engine_sync_id: &str, name: &str) {
-    let key = format!("v1/{engine_sync_id}/lib.json");
-    let plain = serde_json::json!({"v": 1, "name": name}).to_string();
-    let sealed = vault_seal(vk, &lib_meta_aad(vault_id, engine_sync_id), plain.as_bytes());
-    let _ = remote.put_create(&key, &sealed);
+fn allspace_state_path(root: &Path, base: &str) -> PathBuf {
+    crate::store::app_conf_dir(root).join("sync").join(base).join("all_space.local.json")
 }
 
-/// Discover libraries that exist only on the remote (`v1/<base>/libs/<key>/lib.json`): create a
-/// matching local library (same display name → same key) and append it to `libs`.
-fn discover_remote_libraries(
+fn load_allspace_state(root: &Path, base: &str) -> LocalAllSpaceState {
+    std::fs::read_to_string(allspace_state_path(root, base))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_allspace_state(root: &Path, base: &str, st: &LocalAllSpaceState) {
+    let p = allspace_state_path(root, base);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(t) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(p, t);
+    }
+}
+
+fn quick_library() -> crate::store::Library {
+    crate::store::Library {
+        id: QUICK_SPACE_ID.into(),
+        name: crate::store::QUICK_DIR.into(),
+        dir: crate::store::QUICK_DIR.into(),
+        path: None,
+        builtin: true,
+        hidden: false,
+        space_id: QUICK_SPACE_ID.into(),
+    }
+}
+
+/// libraries.json entries (all, including hidden) + the built-in quick space first.
+fn load_sync_libraries(root: &Path) -> Vec<crate::store::Library> {
+    let store = crate::store::Store { root: root.to_path_buf() };
+    let mut libs: Vec<crate::store::Library> = store.load_libraries();
+    libs.insert(0, quick_library());
+    libs
+}
+
+fn save_sync_libraries(root: &Path, libs: &[crate::store::Library]) {
+    let store = crate::store::Store { root: root.to_path_buf() };
+    let user: Vec<crate::store::Library> = libs.iter().filter(|l| l.id != QUICK_SPACE_ID).cloned().collect();
+    store.save_libraries(&user);
+}
+
+/// Give libraries their stable `space_id`: first adopt an unclaimed remote space with the same
+/// display name (so upgrading both devices from v0.1.x matches the existing remote space instead
+/// of creating a duplicate), otherwise assign a fresh UUID. Returns true if anything changed.
+fn adopt_or_assign_space_ids(libs: &mut [crate::store::Library], remote: &AllSpace) -> bool {
+    let mut changed = false;
+    let mut claimed: BTreeSet<String> = libs
+        .iter()
+        .filter(|l| l.id != QUICK_SPACE_ID && !l.space_id.trim().is_empty())
+        .map(|l| l.space_id.clone())
+        .collect();
+    for lib in libs.iter_mut() {
+        if lib.id == QUICK_SPACE_ID {
+            if lib.space_id != QUICK_SPACE_ID {
+                lib.space_id = QUICK_SPACE_ID.into();
+                changed = true;
+            }
+            continue;
+        }
+        if !lib.space_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(m) = remote
+            .spaces
+            .values()
+            .find(|m| m.kind == SpaceKind::Library && !m.deleted && m.name == lib.name && !claimed.contains(&m.space_id))
+        {
+            lib.space_id = m.space_id.clone();
+        } else {
+            lib.space_id = uuid::Uuid::now_v7().to_string();
+        }
+        claimed.insert(lib.space_id.clone());
+        changed = true;
+    }
+    changed
+}
+
+fn build_local_registry(libs: &[crate::store::Library], state: &LocalAllSpaceState) -> AllSpace {
+    let dismissed: BTreeSet<&String> = state.dismissed.iter().collect();
+    let mut reg = AllSpace::empty();
+    for (i, lib) in libs.iter().enumerate() {
+        if lib.id != QUICK_SPACE_ID && dismissed.contains(&lib.space_id) {
+            continue;
+        }
+        let base_meta = state.snapshot.as_ref().and_then(|b| b.spaces.get(&lib.space_id));
+        let kind = if lib.id == QUICK_SPACE_ID { SpaceKind::Quick } else { SpaceKind::Library };
+        reg.spaces.insert(
+            lib.space_id.clone(),
+            SpaceMeta {
+                space_id: lib.space_id.clone(),
+                name: lib.name.clone(),
+                hide: lib.hidden,
+                deleted: false,
+                kind,
+                order: i as u32,
+                hint_path: lib.path.clone(),
+                touched: base_meta.map(|m| m.touched).unwrap_or(0),
+            },
+        );
+    }
+    if let Some(base) = &state.snapshot {
+        for (id, m) in &base.spaces {
+            if m.deleted || m.kind == SpaceKind::Quick || reg.spaces.contains_key(id) || dismissed.contains(id) {
+                continue;
+            }
+            // Present in the last snapshot but missing locally: a local deletion.
+            let mut d = m.clone();
+            d.deleted = true;
+            reg.spaces.insert(id.clone(), d);
+        }
+    }
+    reg
+}
+
+/// Apply the merged registry to the local libraries (create discovered ones, update name/hide,
+/// delete removed ones including their folder). Returns log lines.
+fn apply_registry(
+    root: &Path,
+    libs: &mut Vec<crate::store::Library>,
+    merged: &AllSpace,
+    state: &mut LocalAllSpaceState,
+) -> Vec<String> {
+    let mut logs = Vec::new();
+    let mut dismissed: BTreeSet<String> = state.dismissed.iter().cloned().collect();
+    let ids: Vec<String> = merged.spaces.keys().cloned().collect();
+    for id in ids {
+        let m = &merged.spaces[&id];
+        if m.kind == SpaceKind::Quick || id == QUICK_SPACE_ID {
+            continue;
+        }
+        if m.deleted {
+            if let Some(pos) = libs.iter().position(|l| l.space_id == id) {
+                let lib = libs.remove(pos);
+                let folder = lib.disk_root(root);
+                let sane = folder != root && folder.parent().is_some() && folder.file_name().is_some();
+                if sane && folder.exists() {
+                    if let Err(e) = std::fs::remove_dir_all(&folder) {
+                        logs.push(format!("删除本地库 {} 失败：{e}", lib.name));
+                    }
+                }
+                dismissed.insert(id.clone());
+                logs.push(format!("已删除远端移除的文档库：{}", lib.name));
+            } else {
+                dismissed.insert(id.clone());
+            }
+            continue;
+        }
+        if let Some(lib) = libs.iter_mut().find(|l| l.space_id == id) {
+            if lib.name != m.name {
+                lib.name = m.name.clone();
+            }
+            if lib.hidden != m.hide {
+                lib.hidden = m.hide;
+            }
+        } else {
+            let base_dir = crate::data::file_name(&m.name);
+            let mut dir = base_dir.clone();
+            let mut n = 2;
+            while libs.iter().any(|l| l.dir == dir) || root.join(&dir).exists() {
+                dir = crate::data::numbered(&base_dir, n);
+                n += 1;
+            }
+            let lib_root = root.join(&dir);
+            let _ = std::fs::create_dir_all(lib_root.join("备忘录"));
+            let _ = std::fs::create_dir_all(lib_root.join(crate::store::CONF).join("editor"));
+            let _ = std::fs::create_dir_all(lib_root.join(crate::store::ASSETS));
+            libs.push(crate::store::Library {
+                id: format!("lib-{}", uuid::Uuid::now_v7()),
+                name: m.name.clone(),
+                dir,
+                path: None,
+                builtin: false,
+                hidden: m.hide,
+                space_id: id.clone(),
+            });
+            dismissed.remove(&id);
+            logs.push(format!("发现远端文档库：{}", m.name));
+        }
+    }
+    dismissed.retain(|id| merged.spaces.get(id).map(|m| m.deleted).unwrap_or(false));
+    state.dismissed = dismissed.into_iter().collect();
+    logs
+}
+
+/* ── legacy v0.1.x migration ── */
+
+fn legacy_library_key(lib: &crate::store::Library) -> String {
+    if lib.builtin || lib.is_icloud() {
+        lib.id.clone()
+    } else {
+        format!("lib-{}", &notes_sync::crypto::sha256_hex(lib.name.as_bytes())[..12])
+    }
+}
+
+fn copy_remote_object(remote: &dyn Remote, src: &str, dst: &str) -> Result<(), SyncError> {
+    if let Some(obj) = remote.get(src)? {
+        match remote.put_create(dst, &obj.body)? {
+            PutOutcome::Written { .. } | PutOutcome::PreconditionFailed => {}
+        }
+    }
+    Ok(())
+}
+
+/// First v2 sync against a bucket that only has v0.1.x objects: copy legacy per-library
+/// (`libs/<key>/…`) and single-library (`manifest.bin` + `blobs/…`) objects into
+/// `spaces/<space_id>/…`, and return the registry describing them.
+fn migrate_legacy(
+    base: &str,
+    old_library_id: &str,
+    remote: &dyn Remote,
+    hdr: &VaultHeader,
+    vk: &VaultKey,
+    libs: &mut [crate::store::Library],
+    state: &mut LocalAllSpaceState,
+) -> Result<AllSpace, SyncError> {
+    let mut out = AllSpace::empty();
+    let prefix = format!("v1/{base}/");
+    let keys: Vec<String> = remote.list(&prefix)?.into_iter().map(|(k, _)| k).collect();
+    let mut rels: Vec<String> = keys
+        .iter()
+        .filter_map(|k| k.strip_prefix(&prefix).map(|s| s.to_string()))
+        .collect();
+    rels.sort();
+
+    // 1. Legacy per-library layout: libs/<legacy_key>/<rest>
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in &rels {
+        if let Some(rest) = rel.strip_prefix("libs/") {
+            if let Some((key, suffix)) = rest.split_once('/') {
+                if !key.is_empty() && !suffix.is_empty() {
+                    groups.entry(key.to_string()).or_default().push(suffix.to_string());
+                }
+            }
+        }
+    }
+    for (idx, (legacy_key, suffixes)) in groups.iter().enumerate() {
+        let mut name: Option<String> = None;
+        let meta_key = format!("v1/{base}/libs/{legacy_key}/lib.json");
+        if let Some(obj) = remote.get(&meta_key)? {
+            let aad = format!("lib-meta-v1:{}:{base}/libs/{legacy_key}", hdr.vault_id).into_bytes();
+            if let Ok(plain) = vault_open(vk, &aad, &obj.body) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                    if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
+                        if !n.trim().is_empty() {
+                            name = Some(n.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let matched_pos = libs.iter().position(|l| {
+            l.id != QUICK_SPACE_ID
+                && (legacy_library_key(l) == *legacy_key || name.as_deref() == Some(l.name.as_str()))
+        });
+        if name.is_none() {
+            name = matched_pos.map(|p| libs[p].name.clone()).or_else(|| Some(legacy_key.clone()));
+        }
+        let name = name.unwrap_or_else(|| legacy_key.clone());
+        let space_id = match matched_pos {
+            Some(p) => {
+                if libs[p].space_id.trim().is_empty() {
+                    libs[p].space_id = uuid::Uuid::now_v7().to_string();
+                }
+                libs[p].space_id.clone()
+            }
+            None => uuid::Uuid::now_v7().to_string(),
+        };
+        for suffix in suffixes {
+            if suffix == "lib.json" {
+                continue;
+            }
+            let src = format!("v1/{base}/libs/{legacy_key}/{suffix}");
+            let dst = format!("v1/{base}/spaces/{space_id}/{suffix}");
+            copy_remote_object(remote, &src, &dst)?;
+        }
+        let (hide, hint_path, order) = match matched_pos {
+            Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
+            None => (false, None, 1000 + idx as u32),
+        };
+        out.spaces.insert(
+            space_id.clone(),
+            SpaceMeta { space_id: space_id.clone(), name, hide, deleted: false, kind: SpaceKind::Library, order, hint_path, touched: 0 },
+        );
+        state.legacy_map.insert(legacy_key.clone(), space_id);
+    }
+
+    // 2. Legacy single-library layout (v0.1.6): manifest.bin + blobs/...
+    if rels.iter().any(|r| r == "manifest.bin") {
+        let matched_pos = libs
+            .iter()
+            .position(|l| l.id != QUICK_SPACE_ID && (l.id == old_library_id || (l.is_icloud() && old_library_id == "icloud")));
+        let name = matched_pos.map(|p| libs[p].name.clone()).unwrap_or_else(|| "恢复的文档库".to_string());
+        let space_id = match matched_pos {
+            Some(p) => {
+                if libs[p].space_id.trim().is_empty() {
+                    libs[p].space_id = uuid::Uuid::now_v7().to_string();
+                }
+                libs[p].space_id.clone()
+            }
+            None => uuid::Uuid::now_v7().to_string(),
+        };
+        for rel in &rels {
+            if rel == "manifest.bin" || rel.starts_with("blobs/") {
+                let src = format!("v1/{base}/{rel}");
+                let dst = format!("v1/{base}/spaces/{space_id}/{rel}");
+                copy_remote_object(remote, &src, &dst)?;
+            }
+        }
+        let (hide, hint_path, order) = match matched_pos {
+            Some(p) => (libs[p].hidden, libs[p].path.clone(), p as u32),
+            None => (false, None, 2000),
+        };
+        out.spaces.insert(
+            space_id.clone(),
+            SpaceMeta { space_id: space_id.clone(), name, hide, deleted: false, kind: SpaceKind::Library, order, hint_path, touched: 0 },
+        );
+        state.legacy_map.insert(String::new(), space_id);
+    }
+    Ok(out)
+}
+
+/* ── one all_space round ── */
+
+struct RoundReport {
+    total: RoundStats,
+    any_changed: bool,
+    combined_overrides: BTreeMap<String, Vec<u8>>,
+    combined_focus_before: Option<Vec<u8>>,
+    errors: Vec<String>,
+    logs: Vec<String>,
+    spaces: usize,
+}
+
+fn run_all_round(
     root: &Path,
     c: &SyncConfig,
-    libs: &mut Vec<crate::store::Library>,
-) -> Result<usize, notes_sync::SyncError> {
-    let remote = S3Remote::new(c.s3()).map_err(|e| notes_sync::SyncError::Config(e.to_string()))?;
-    let (hdr, vk) = unlock_vault(&remote, c)?;
-    let base = base_sync_id(c);
-    let list_prefix = format!("v1/{base}/libs/");
-    let keys = remote.list(&list_prefix)?;
-    let local_keys: std::collections::BTreeSet<String> = libs.iter().map(library_key).collect();
-    let mut created = 0usize;
-    for (obj_key, _) in keys {
-        let Some(rest) = obj_key.strip_prefix(&list_prefix) else { continue };
-        let Some(libkey) = rest.strip_suffix("/lib.json") else { continue };
-        if libkey.is_empty() || libkey.contains('/') || local_keys.contains(libkey) {
-            continue;
-        }
-        let engine_sync_id = format!("{base}/libs/{libkey}");
-        let meta_key = format!("v1/{engine_sync_id}/lib.json");
-        let Some(obj) = remote.get(&meta_key)? else { continue };
-        let Ok(plain) = vault_open(&vk, &lib_meta_aad(&hdr.vault_id, &engine_sync_id), &obj.body) else { continue };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) else { continue };
-        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let store = crate::store::Store { root: root.to_path_buf() };
-        let mut entries = store.load_libraries();
-        if entries.iter().any(|l| l.name == name) {
-            continue;
-        }
-        // Unique folder directory for the new local library.
-        let base_dir = crate::data::file_name(&name);
-        let mut dir = base_dir.clone();
-        let mut n = 2;
-        while entries.iter().any(|l| l.dir == dir) || root.join(&dir).exists() {
-            dir = crate::data::numbered(&base_dir, n);
-            n += 1;
-        }
-        let lib_dir = root.join(&dir);
-        let _ = std::fs::create_dir_all(lib_dir.join("备忘录"));
-        let _ = std::fs::create_dir_all(lib_dir.join(crate::store::CONF).join("editor"));
-        let _ = std::fs::create_dir_all(lib_dir.join(crate::store::ASSETS));
-        let lib = crate::store::Library {
-            id: format!("lib-{}", chrono::Utc::now().timestamp_millis()),
-            name: name.clone(),
-            dir: dir.clone(),
-            path: None,
-            builtin: false,
-            hidden: false,
-        };
-        entries.push(lib.clone());
-        store.save_libraries(&entries);
-        libs.push(lib);
-        created += 1;
+    overrides: &BTreeMap<String, Vec<u8>>,
+    focus: Option<&str>,
+    allow_reset: bool,
+) -> RoundReport {
+    let mut rep = RoundReport {
+        total: RoundStats::default(),
+        any_changed: false,
+        combined_overrides: BTreeMap::new(),
+        combined_focus_before: None,
+        errors: Vec::new(),
+        logs: Vec::new(),
+        spaces: 0,
+    };
+    if let Err(e) = run_all_round_inner(root, c, overrides, focus, allow_reset, &mut rep) {
+        rep.errors.push(e.to_string());
     }
-    Ok(created)
+    rep
+}
+
+fn run_all_round_inner(
+    root: &Path,
+    c: &SyncConfig,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    focus: Option<&str>,
+    allow_reset: bool,
+    rep: &mut RoundReport,
+) -> Result<(), SyncError> {
+    let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| SyncError::Config(e.to_string()))?);
+    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
+    let base = base_sync_id(c);
+    let key = format!("v1/{base}/all_space.json");
+    let mut lstate = load_allspace_state(root, &base);
+    let mut libs = load_sync_libraries(root);
+
+    // Fetch + merge + CAS commit the registry (retry on 412).
+    let mut merged_final: Option<AllSpace> = None;
+    let mut etag_final: Option<String> = None;
+    let mut migrated = false;
+    for _attempt in 0..5 {
+        let current = remote.get(&key)?;
+        let (remote_reg, etag) = match &current {
+            Some(o) => (decrypt_allspace(&vk, &hdr.vault_id, &base, &o.body)?, Some(o.etag.clone())),
+            None => {
+                if !migrated && lstate.snapshot.is_none() {
+                    migrated = true;
+                    let m = migrate_legacy(&base, &c.library_id, remote.as_ref(), &hdr, &vk, &mut libs, &mut lstate)?;
+                    save_sync_libraries(root, &libs);
+                    (m, None)
+                } else {
+                    (AllSpace::empty(), None)
+                }
+            }
+        };
+        if adopt_or_assign_space_ids(&mut libs, &remote_reg) {
+            save_sync_libraries(root, &libs);
+        }
+        let local_reg = build_local_registry(&libs, &lstate);
+        let mut merged = merge_allspace(lstate.snapshot.as_ref(), &local_reg, &remote_reg);
+        let differs = match &current {
+            Some(_) => merged.spaces != remote_reg.spaces,
+            None => !merged.spaces.is_empty(),
+        };
+        if differs {
+            merged.seq = remote_reg.seq + 1;
+            let body = encrypt_allspace(&vk, &hdr.vault_id, &base, &merged)?;
+            let res = match &etag {
+                Some(e) => remote.put_update(&key, &body, e),
+                None => remote.put_create(&key, &body),
+            };
+            match res {
+                Ok(PutOutcome::Written { etag: new_etag }) => {
+                    merged_final = Some(merged);
+                    etag_final = Some(new_etag);
+                    break;
+                }
+                Ok(PutOutcome::PreconditionFailed) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            merged.seq = remote_reg.seq;
+            merged_final = Some(merged);
+            etag_final = etag;
+            break;
+        }
+    }
+    let mut merged = merged_final.ok_or(SyncError::RetryConflict)?;
+    rep.spaces = merged.spaces.values().filter(|m| !m.deleted).count();
+
+    // Apply the registry to local libraries.
+    let logs = apply_registry(root, &mut libs, &merged, &mut lstate);
+    rep.logs.extend(logs);
+    save_sync_libraries(root, &libs);
+
+    // Sync the content of every non-deleted space (hide is irrelevant to syncing).
+    let space_ids: Vec<String> = merged.spaces.keys().cloned().collect();
+    let mut touched_ids: Vec<String> = Vec::new();
+    for sid in &space_ids {
+        let meta = merged.spaces[sid].clone();
+        if meta.deleted {
+            continue;
+        }
+        let Some(lib) = libs.iter().find(|l| l.space_id == *sid).cloned() else {
+            continue;
+        };
+        let dir_prefix = format!("{}/", lib.dir);
+        let lib_overrides: BTreeMap<String, Vec<u8>> = overrides
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix(&dir_prefix).map(|rel| (rel.to_string(), v.clone())))
+            .collect();
+        let focus_rel = focus.and_then(|p| p.strip_prefix(&dir_prefix).map(|s| s.to_string()));
+        let lib_root = lib.disk_root(root);
+        let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
+        let engine_sync_id = format!("{base}/spaces/{sid}");
+        let state_dir = crate::store::app_conf_dir(root).join("sync").join(&base).join("spaces").join(sid);
+        match sync_once_worker(c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
+            Ok((outcome, changed)) => {
+                if let RoundSummary::Synced(st) = &outcome {
+                    let content_changed = st.uploaded_blobs + st.downloaded_blobs + st.merged_notes + st.conflicts > 0;
+                    rep.total.uploaded_blobs += st.uploaded_blobs;
+                    rep.total.downloaded_blobs += st.downloaded_blobs;
+                    rep.total.merged_notes += st.merged_notes;
+                    rep.total.conflicts += st.conflicts;
+                    rep.total.skipped.extend(st.skipped.clone());
+                    if content_changed {
+                        touched_ids.push(sid.clone());
+                    }
+                }
+                if changed {
+                    rep.any_changed = true;
+                    for (k, v) in &lib_overrides {
+                        rep.combined_overrides.insert(format!("{dir_prefix}{k}"), v.clone());
+                    }
+                    if focus_rel.is_some() {
+                        rep.combined_focus_before = focus_before;
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = match &e {
+                    SyncError::RemoteReset => "云端同步数据已被清空/丢失。如确认要用本机内容重建云端，请点「重新初始化远端」".to_string(),
+                    other => other.to_string(),
+                };
+                rep.errors.push(format!("{}：{msg}", lib.name));
+            }
+        }
+    }
+
+    // Bump touched counters for spaces whose content changed, then re-commit all_space.
+    if !touched_ids.is_empty() {
+        for sid in &touched_ids {
+            if let Some(m) = merged.spaces.get_mut(sid) {
+                m.touched = m.touched.saturating_add(1);
+            }
+        }
+        merged.seq = merged.seq.saturating_add(1);
+        if let Ok(body) = encrypt_allspace(&vk, &hdr.vault_id, &base, &merged) {
+            match &etag_final {
+                Some(e) => {
+                    let _ = remote.put_update(&key, &body, e);
+                }
+                None => {
+                    let _ = remote.put_create(&key, &body);
+                }
+            }
+        }
+    }
+
+    lstate.snapshot = Some(merged);
+    save_allspace_state(root, &base, &lstate);
+    Ok(())
+}
+
+enum RoundSummary {
+    Unchanged,
+    Synced(RoundStats),
+}
+
+fn sync_once_worker(
+    c: &SyncConfig,
+    library_root: &Path,
+    engine_sync_id: &str,
+    state_dir: &Path,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    allow_reset: bool,
+) -> Result<(RoundSummary, bool), SyncError> {
+    let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| SyncError::Config(e.to_string()))?);
+    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
+    let mut engine = Engine::open(
+        library_root.to_path_buf(),
+        state_dir.to_path_buf(),
+        hdr.vault_id.clone(),
+        engine_sync_id.to_string(),
+        vk,
+        remote,
+    )?;
+    match engine.sync_round(overrides, allow_reset)? {
+        notes_sync::engine::RoundOutcome::Unchanged => Ok((RoundSummary::Unchanged, false)),
+        notes_sync::engine::RoundOutcome::Synced(stats) => {
+            let changed = stats.uploaded_blobs > 0
+                || stats.downloaded_blobs > 0
+                || stats.merged_notes > 0
+                || stats.conflicts > 0;
+            Ok((RoundSummary::Synced(stats), changed))
+        }
+    }
 }
 
 fn run_worker(
@@ -409,10 +854,14 @@ fn run_worker(
             SyncCmd::Stop => break,
             SyncCmd::Renamed { old, new } => {
                 let c = cfg.lock().unwrap().clone();
-                for lib in visible_libraries(&root) {
+                let base = base_sync_id(&c);
+                for lib in load_sync_libraries(&root) {
+                    if lib.space_id.trim().is_empty() {
+                        continue;
+                    }
                     let prefix = format!("{}/", lib.dir);
                     if let (Some(o), Some(n)) = (old.strip_prefix(&prefix), new.strip_prefix(&prefix)) {
-                        let (_lr, _sid, state_dir) = library_paths(&root, &c.sync_id, &lib);
+                        let state_dir = crate::store::app_conf_dir(&root).join("sync").join(&base).join("spaces").join(&lib.space_id);
                         let store = notes_sync::state::StateStore::new(state_dir);
                         if let Err(e) = notes_sync::engine::rename_in_state(&store, o, n) {
                             send(SyncEvent::Log(format!("记录改名失败（{}）：{e}", lib.name)));
@@ -465,80 +914,23 @@ fn run_worker(
                     continue;
                 }
                 if !c.missing().is_empty() {
-                    send(SyncEvent::Status(SyncStatus::Error(format!(
-                        "缺少配置：{}",
-                        c.missing().join("、")
-                    ))));
-                    continue;
-                }
-                let mut libs = visible_libraries(&root);
-                match discover_remote_libraries(&root, &c, &mut libs) {
-                    Ok(n) if n > 0 => {
-                        send(SyncEvent::Log(format!("发现远端文档库 {n} 个，已创建到本机")));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        send(SyncEvent::Log(format!("发现远端文档库失败：{e}")));
-                    }
-                }
-                if libs.is_empty() {
-                    send(SyncEvent::Status(SyncStatus::Idle {
-                        last_ok: Some(now_secs()),
-                        detail: "没有可见的文档库".into(),
-                    }));
+                    send(SyncEvent::Status(SyncStatus::Error(format!("缺少配置：{}", c.missing().join("、")))));
                     continue;
                 }
                 busy.store(true, Ordering::SeqCst);
                 send(SyncEvent::Status(SyncStatus::Syncing));
-                let mut total = notes_sync::engine::RoundStats::default();
-                let mut any_changed = false;
-                let mut combined_overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-                let mut combined_focus_before: Option<Vec<u8>> = None;
-                let mut errors: Vec<String> = Vec::new();
-                for lib in &libs {
-                    let prefix = format!("{}/", lib.dir);
-                    // Engine paths are library-relative; app note ids are root-relative.
-                    let lib_overrides: BTreeMap<String, Vec<u8>> = overrides
-                        .iter()
-                        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|rel| (rel.to_string(), v.clone())))
-                        .collect();
-                    let focus_rel = focus.as_ref().and_then(|p| p.strip_prefix(&prefix).map(|s| s.to_string()));
-                    let (lib_root, engine_sync_id, state_dir) = library_paths(&root, &c.sync_id, lib);
-                    let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
-                    match sync_once_worker(&c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset, &lib.name) {
-                        Ok((outcome, changed)) => {
-                            if let RoundSummary::Synced(st) = &outcome {
-                                total.uploaded_blobs += st.uploaded_blobs;
-                                total.downloaded_blobs += st.downloaded_blobs;
-                                total.merged_notes += st.merged_notes;
-                                total.conflicts += st.conflicts;
-                                total.skipped.extend(st.skipped.clone());
-                            }
-                            if changed {
-                                any_changed = true;
-                                for (k, v) in &lib_overrides {
-                                    combined_overrides.insert(format!("{prefix}{k}"), v.clone());
-                                }
-                                if focus_rel.is_some() {
-                                    combined_focus_before = focus_before;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let msg = match &e {
-                                notes_sync::SyncError::RemoteReset => {
-                                    "云端同步数据已被清空/丢失。如确认要用本机内容重建云端，请点「重新初始化远端」".to_string()
-                                }
-                                other => other.to_string(),
-                            };
-                            errors.push(format!("{}：{msg}", lib.name));
-                        }
-                    }
+                let rep = run_all_round(&root, &c, &overrides, focus.as_deref(), allow_reset);
+                for l in &rep.logs {
+                    send(SyncEvent::Log(l.clone()));
                 }
-                if any_changed {
+                if rep.any_changed {
                     let (m, cv) = (Mutex::new(false), Condvar::new());
                     let ack: ReloadAck = Arc::new((m, cv));
-                    send(SyncEvent::Reload { overrides_used: combined_overrides, focus_before: combined_focus_before, ack: ack.clone() });
+                    send(SyncEvent::Reload {
+                        overrides_used: rep.combined_overrides,
+                        focus_before: rep.combined_focus_before,
+                        ack: ack.clone(),
+                    });
                     let (m, cv) = &*ack;
                     let mut g = m.lock().unwrap();
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -552,61 +944,28 @@ fn run_worker(
                     }
                 }
                 busy.store(false, Ordering::SeqCst);
-                if !errors.is_empty() {
-                    send(SyncEvent::Status(SyncStatus::Error(errors.join("；"))));
+                if !rep.errors.is_empty() {
+                    send(SyncEvent::Status(SyncStatus::Error(rep.errors.join("；"))));
                 } else {
-                    let nothing = total.uploaded_blobs + total.downloaded_blobs + total.merged_notes + total.conflicts == 0;
+                    let nothing = rep.total.uploaded_blobs
+                        + rep.total.downloaded_blobs
+                        + rep.total.merged_notes
+                        + rep.total.conflicts
+                        == 0;
+                    let spaces = rep.spaces;
                     send(SyncEvent::Status(SyncStatus::Idle {
                         last_ok: Some(now_secs()),
                         detail: if nothing {
-                            format!("{} 个库，已是最新", libs.len())
+                            format!("{spaces} 个空间，已是最新")
                         } else {
                             format!(
-                                "{} 个库：上传 {} · 下载 {} · 合并 {} · 冲突 {}",
-                                libs.len(), total.uploaded_blobs, total.downloaded_blobs, total.merged_notes, total.conflicts
+                                "{spaces} 个空间：上传 {} · 下载 {} · 合并 {} · 冲突 {}",
+                                rep.total.uploaded_blobs, rep.total.downloaded_blobs, rep.total.merged_notes, rep.total.conflicts
                             )
                         },
                     }));
                 }
             }
-        }
-    }
-}
-
-enum RoundSummary {
-    Unchanged,
-    Synced(notes_sync::engine::RoundStats),
-}
-
-fn sync_once_worker(
-    c: &SyncConfig,
-    library_root: &Path,
-    engine_sync_id: &str,
-    state_dir: &Path,
-    overrides: &BTreeMap<String, Vec<u8>>,
-    allow_reset: bool,
-    lib_name: &str,
-) -> Result<(RoundSummary, bool), notes_sync::SyncError> {
-    let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| notes_sync::SyncError::Config(e.to_string()))?);
-    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
-    // Publish the library display name so other devices can auto-create the matching library.
-    write_lib_meta(remote.as_ref(), &hdr.vault_id, &vk, engine_sync_id, lib_name);
-    let mut engine = Engine::open(
-        library_root.to_path_buf(),
-        state_dir.to_path_buf(),
-        hdr.vault_id.clone(),
-        engine_sync_id.to_string(),
-        vk,
-        remote,
-    )?;
-    match engine.sync_round(overrides, allow_reset)? {
-        notes_sync::engine::RoundOutcome::Unchanged => Ok((RoundSummary::Unchanged, false)),
-        notes_sync::engine::RoundOutcome::Synced(stats) => {
-            let changed = stats.uploaded_blobs > 0
-                || stats.downloaded_blobs > 0
-                || stats.merged_notes > 0
-                || stats.conflicts > 0;
-            Ok((RoundSummary::Synced(stats), changed))
         }
     }
 }
@@ -641,7 +1000,6 @@ impl SyncController {
         self.cfg.lock().unwrap().clone()
     }
 
-    /// Mutate + persist the config. Generates `sync_id` on first use.
     pub fn update(&mut self, f: impl FnOnce(&mut SyncConfig)) {
         let mut g = self.cfg.lock().unwrap();
         f(&mut g);
@@ -660,7 +1018,6 @@ impl SyncController {
         }
     }
 
-    /// True while the worker owns the library files (sync round or waiting for reload ack).
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
     }
@@ -683,8 +1040,6 @@ impl SyncController {
         }
     }
 
-    /// Report an app-level rename (flush_save / move_note) so the sync state follows it without
-    /// waiting for the next scan.
     pub fn notify_rename(&self, old: &str, new: &str) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(SyncCmd::Renamed { old: old.to_string(), new: new.to_string() });

@@ -105,6 +105,9 @@ pub struct Library {
     /// 移出侧边栏: kept on disk, not listed.
     #[serde(default)]
     pub hidden: bool,
+    /// Stable sync identity in the remote `all_space` registry (UUID; quick notes use "quick").
+    #[serde(default)]
+    pub space_id: String,
 }
 
 impl Library {
@@ -707,7 +710,7 @@ impl Store {
     /// directory under the app root with its own folders, `.conf/` and `assets/`.
     pub fn load_libraries(&self) -> Vec<Library> {
         let path = self.app_file(LIBRARIES_FILE);
-        let mut def = |id: &str, name: &str, dir: &str, builtin: bool| Library { id: id.into(), name: name.into(), dir: dir.into(), path: None, builtin, hidden: false };
+        let mut def = |id: &str, name: &str, dir: &str, builtin: bool| Library { id: id.into(), name: name.into(), dir: dir.into(), path: None, builtin, hidden: false, space_id: String::new() };
         if let Ok(text) = fs::read_to_string(&path) {
             #[derive(serde::Deserialize)]
             struct File { libraries: Vec<Library> }
@@ -1444,7 +1447,7 @@ mod folder_delete_tests {
         fs::create_dir_all(&ext).unwrap();
         let s = Store { root: root.clone() };
         let mut libs = s.load_libraries();
-        libs.push(Library { id: "lib-t".into(), name: "TT".into(), dir: "TT".into(), path: Some(ext.to_string_lossy().to_string()), builtin: false, hidden: false });
+        libs.push(Library { id: "lib-t".into(), name: "TT".into(), dir: "TT".into(), path: Some(ext.to_string_lossy().to_string()), builtin: false, hidden: false, space_id: String::new() });
         s.save_libraries(&libs);
         s.ensure_lib_conf_assets("TT");
         assert!(ext.join(".conf/editor").is_dir());

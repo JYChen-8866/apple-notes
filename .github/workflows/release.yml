@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.6)"
         required: true
-        default: "v0.1.7"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -73,8 +73,9 @@ jobs:
 
             ### 更新内容
             - 云同步（S3 兼容存储，端到端加密）：纯 Rust `notes-sync` 引擎 + 设置 › 同步；Argon2id + XChaCha20-Poly1305，三路自动合并、无冲突弹窗，`If-Match` 条件写 + 崩溃恢复事务；Secret Key / 口令存系统钥匙串，支持恢复码与 Sync ID 跨设备恢复。
-            - **同步全部文档库**：不再需要选择库——快速备忘录与所有文档库（含已隐藏的）自动逐库同步；修复设置页「同步哪个文档库」选择器。
-            - **远端文档库自动出现**：每个库同步时写入加密的库名元数据 `lib.json`；另一台设备同步时自动发现远端库并在本机创建同名文档库、拉取全部笔记（如另一台设备的 `note` 库）。
+            - **同步模型升级 all_space（v2）**：远端一份加密的 `all_space.json` 登记所有 space（文档库），每个 space 有稳定 `space_id`（UUID，改名/换路径/换系统都不变）；`hide` 只影响侧边栏显示，**隐藏的 space 内容照常同步**；`locate` 路径只存本机（macOS/Windows 可各不相同）。
+            - **换设备自动出现全部库**：同步一次后，远端所有 space（含隐藏的、快速备忘录内置 space）自动在本机建库并拉取笔记；升级时自动迁移 v0.1.x 的 `libs/<key>/` 与单库 `manifest.bin` 数据到 `spaces/<space_id>/`。
+            - **删库 = 真删除**：一侧删库 → 其他设备移除该库并删除本地目录；删 vs 改（`touched` 增长）时保留修改；远端留 tombstone。
             - 同步期间持有门禁 + Reload 确认 + UI 线程 rebase：同步时继续输入不会被覆盖，也不会用旧缓冲覆盖合并结果；超限文件按条目跳过且不会被对账误删/覆盖；远端库重置/回滚显式检测。
             - Windows 快捷键修复：leaf-ui 的 PC 键位映射此前在非 macOS 上全部被丢弃，现已恢复（Enter / Backspace / Delete / Ctrl+C/V / Ctrl+Z 等全部生效）；补充 Windows IME 处理。
             - release 构建启用最高优化（opt-level 3、fat LTO、codegen-units 1、panic abort、strip）。

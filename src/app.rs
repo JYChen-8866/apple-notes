@@ -2750,9 +2750,10 @@ impl NotesApp {
             let _ = std::fs::create_dir_all(path.join("备忘录"));
         }
         let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
-        self.libraries.push(Library { id, name, dir: dir.clone(), path: Some(path.to_string_lossy().to_string()), builtin: false, hidden: false });
+        self.libraries.push(Library { id, name, dir: dir.clone(), path: Some(path.to_string_lossy().to_string()), builtin: false, hidden: false, space_id: String::new() });
         // Save first: ensure_library_dirs resolves the library's real location through libraries.json.
         self.store.save_libraries(&self.libraries);
+        self.sync_now();
         self.store.ensure_library_dirs(&dir);
         self.notes = self.store.scan();
         self.fp = self.store.fingerprint();
@@ -2783,8 +2784,9 @@ impl NotesApp {
             return;
         }
         let id = format!("lib-{}", chrono::Local::now().timestamp_millis());
-        self.libraries.push(Library { id, name, dir: dir.clone(), path: None, builtin: false, hidden: false });
+        self.libraries.push(Library { id, name, dir: dir.clone(), path: None, builtin: false, hidden: false, space_id: String::new() });
         self.store.save_libraries(&self.libraries);
+        self.sync_now();
         self.store.ensure_lib_conf_assets(&dir);
         self.new_lib = None;
         self.fp = self.store.fingerprint();
@@ -2801,6 +2803,7 @@ impl NotesApp {
         let prefix = format!("{}/", lib.dir);
         let memo = lib.memo_dir();
         self.store.save_libraries(&self.libraries);
+        self.sync_now();
         self.lib_menu = None;
         let extra_here = self.selected_extra.and_then(|i| self.extra_folders.get(i)).and_then(|e| e.dir.as_deref()).is_some_and(|d| d.starts_with(&prefix));
         if extra_here || self.lib_folder.as_deref().is_some_and(|d| d == memo || d.starts_with(&prefix)) {
@@ -2818,6 +2821,7 @@ impl NotesApp {
             let dir = lib.dir.clone();
             let icloud = lib.is_icloud();
             self.store.save_libraries(&self.libraries);
+        self.sync_now();
             // A deleted iCloud library had its folder removed: bring the empty library back.
             if icloud {
                 if self.store.disk(&format!("{dir}/备忘录")).exists() {
@@ -2883,6 +2887,7 @@ impl NotesApp {
                 l.hidden = true;
             }
             self.store.save_libraries(&self.libraries);
+        self.sync_now();
             self.lib_menu = None;
             self.fp = self.store.fingerprint();
             self.selected_extra = None;
@@ -2896,6 +2901,7 @@ impl NotesApp {
         let _ = self.store.remove_library_dir(&lib.dir);
         self.libraries.remove(idx);
         self.store.save_libraries(&self.libraries);
+        self.sync_now();
         self.lib_menu = None;
         self.fp = self.store.fingerprint();
         let extra_here = self.selected_extra.and_then(|i| self.extra_folders.get(i)).and_then(|e| e.dir.as_deref()).is_some_and(|d| d.starts_with(&prefix));
