@@ -3939,14 +3939,14 @@ fn editor_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>
     }
 
     if let Some(run) = &this.run_panel {
-        doc = doc.child(run_panel(run, cx));
+        doc = doc.child(run_panel(this, run, cx));
     }
 
     e.child(doc)
 }
 
 /// 代码运行 output panel: floats at the bottom-left of the document area.
-fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
+fn run_panel(this: &NotesApp, run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
     let (dot, status) = match run.status {
         RunStatus::Running => (0xFAAB1F, "运行中…"),
         RunStatus::Done => (0x34C759, "完成"),
@@ -3980,11 +3980,11 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
                 .child(div().ui(12.0, 500.0).text_color(c(INK)).child("停止")),
         );
     } else {
-        if run.failed() {
-            let reason = run.failure_text();
+        if run.failed() || run.has_output() {
+            let (label, text) = if run.failed() { ("复制失败原因", run.failure_text()) } else { ("复制", run.output_text()) };
             head = head.child(
                 div()
-                    .id("run-copy-error")
+                    .id(if run.failed() { "run-copy-error" } else { "run-copy" })
                     .flex_none()
                     .h(px(24.))
                     .px(px(10.))
@@ -3995,10 +3995,10 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
                     .cursor_pointer()
                     .hover(|s| s.bg(c(0xDDDDDD)))
                     .on_click(cx.listener(move |_this, _: &ClickEvent, _w, cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(reason.clone()));
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
                         cx.notify();
                     }))
-                    .child(div().ui(12.0, 500.0).text_color(c(INK)).child("复制失败原因")),
+                    .child(div().ui(12.0, 500.0).text_color(c(INK)).child(label)),
             );
         }
         if run.has_output() && !run.failed() {
@@ -4035,7 +4035,21 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
                 .child("×"),
         );
     }
-    let mut body = div().id("run-body").flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(10.)).flex_1().min_h(px(0.)).overflow_y_scroll();
+    let mut body = div()
+        .id("run-body")
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(12.))
+        .pb(px(10.))
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .track_scroll(&this.run_scroll)
+        .pr(px(14.))
+        .on_scroll(cx.listener(|_this, _: &ScrollEvent, window, cx| {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }));
     let mut lines = 0usize;
     if run.failed() {
         // A failed run (e.g. rustc diagnostics) can be long: don't render it in the panel —
@@ -4077,8 +4091,49 @@ fn run_panel(run: &RunPanel, cx: &mut Context<NotesApp>) -> AnyElement {
         .overflow_hidden()
         .child(div().flex_none().px(px(12.)).py(px(9.)).flex().items_center().child(head))
         .child(div().flex_none().h(px(1.)).bg(c(0xE6E6E8)))
-        .child(body)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(
+                    run_scrollbar(this.run_scroll.clone())
+                        .absolute()
+                        .right(px(0.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(16.)),
+                ),
+        )
         .into_any_element()
+}
+
+/// A slim, always-visible scrollbar for the run output (track #F0F0F0, capsule thumb #B0B0B4).
+fn run_scrollbar(handle: ScrollHandle) -> Canvas<Option<(f32, f32)>> {
+    let prep = handle.clone();
+    canvas(
+        move |bounds, _window, _cx| {
+            let max = f32::from(prep.max_offset().y).max(0.0);
+            if max <= 1.0 {
+                return None;
+            }
+            let view = f32::from(bounds.size.height).max(1.0);
+            let thumb = (view * (view / (view + max))).max(24.0).min(view);
+            let f = ((-f32::from(prep.offset().y)).max(0.0) / max).clamp(0.0, 1.0);
+            Some((thumb, (view - thumb) * f))
+        },
+        move |bounds, state, window, _cx| {
+            let Some((thumb, y)) = state else { return };
+            let x = bounds.right() - px(4. + 6.);
+            let track = Bounds::new(point(x, bounds.top() + px(4.)), size(px(6.), px(f32::from(bounds.size.height) - 8.)));
+            window.paint_quad(fill(track, c(0xF0F0F0)).corner_radii(px(3.)));
+            let thumb = Bounds::new(point(x, bounds.top() + px(4. + y)), size(px(6.), px(thumb)));
+            window.paint_quad(fill(thumb, c(0xB0B0B4)).corner_radii(px(3.)));
+        },
+    )
 }
 
 /// Toolbar icon button with a click handler.

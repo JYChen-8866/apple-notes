@@ -104,6 +104,18 @@ impl RunPanel {
     pub fn has_output(&self) -> bool {
         !self.stdout.trim().is_empty() || !self.stderr.trim().is_empty()
     }
+    /// The run's stdout + stderr (trimmed), for 复制 / 插入结果.
+    pub fn output_text(&self) -> String {
+        let mut out = String::new();
+        if !self.stdout.trim().is_empty() {
+            out.push_str(self.stdout.trim_end());
+        }
+        if !self.stderr.trim().is_empty() {
+            if !out.is_empty() { out.push('\n'); }
+            out.push_str(self.stderr.trim_end());
+        }
+        out
+    }
     /// What a failed run copies: stderr (compiler diagnostics / crash), else stdout, else the message.
     pub fn failure_text(&self) -> String {
         if !self.stderr.trim().is_empty() {

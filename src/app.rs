@@ -503,6 +503,7 @@ pub struct NotesApp {
     /// 代码运行 (remote runner): config (`.conf/runner.json`), the output panel and its task.
     pub runner_cfg: RunnerConfig,
     pub run_panel: Option<RunPanel>,
+    pub run_scroll: ScrollHandle,
     pub runner_url_input: Entity<InputState>,
     pub runner_token_input: Entity<InputState>,
     run_rx: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<RunEvent>>>>,
@@ -721,6 +722,7 @@ impl NotesApp {
             ai_key_input,
             runner_cfg,
             run_panel: None,
+            run_scroll: ScrollHandle::new(),
             runner_url_input,
             runner_token_input,
             run_rx: None,
@@ -2532,6 +2534,7 @@ impl NotesApp {
         let (tx, rx) = std::sync::mpsc::channel::<RunEvent>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
         self.run_rx = Some(rx.clone());
+        self.run_scroll.set_offset(point(px(0.), px(0.)));
         self.run_panel = Some(RunPanel { block_id, lang: lang.clone(), status: RunStatus::Running, stdout: String::new(), stderr: String::new(), message: "运行中…".into() });
         std::thread::spawn(move || {
             crate::runner::run_blocking(&cfg, &lang, &code, &cancel, &tx);
@@ -2626,15 +2629,7 @@ impl NotesApp {
         if p.block_id == 0 || !p.has_output() {
             return;
         }
-        let mut out = String::new();
-        if !p.stdout.trim().is_empty() {
-            out.push_str(p.stdout.trim_end());
-        }
-        if !p.stderr.trim().is_empty() {
-            if !out.is_empty() { out.push('\n'); }
-            out.push_str(p.stderr.trim_end());
-        }
-        let out = out.replace("```", "``\\`");
+        let out = p.output_text().replace("```", "``\\`");
         let md = format!("```text\n{out}\n```");
         let snap = leaf_editor::SelectionSnapshot {
             blocks: Vec::new(),
