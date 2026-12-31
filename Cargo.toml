@@ -23,7 +23,7 @@ members = [
 exclude = ["vendor/gpui_platform_apple", "vendor/pele-rs"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 publish = false
 
@@ -69,3 +69,7 @@ opt-level = 2
 # a CFNumber entry (Helvetica, Arial) — no family resolves there. The vendored copy keeps the
 # face instead; the fixes are cfg(target_os = "ios"), macOS keeps the stock code path.
 gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
+# Official gpui_platform_windows 0.3.0 drops keys that arrive as VK_PROCESSKEY while a Windows
+# IME (e.g. Microsoft Pinyin) is open: Enter / Backspace / Delete / arrows do nothing. The
+# vendored copy routes non-text keys through ImmGetVirtualKey when no composition is active.
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }

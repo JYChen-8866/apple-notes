@@ -70,8 +70,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                 cx.stop_propagation();
                 return;
             }
-            if (ev.keystroke.key == "up" || ev.keystroke.key == "down")
-                && this.focus.is_focused(window)
+            let list_focused = this.focus.is_focused(window)
                 && !this.settings_open
                 && !this.trash_open
                 && !this.ai_open
@@ -80,10 +79,17 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                 && this.popover.is_none()
                 && this.ctx_menu.is_none()
                 && this.note_menu.is_none()
-                && this.lib_menu.is_none()
-            {
+                && this.lib_menu.is_none();
+            if (ev.keystroke.key == "up" || ev.keystroke.key == "down") && list_focused {
                 let delta = if ev.keystroke.key == "up" { -1 } else { 1 };
                 this.move_note_selection(delta, ev.keystroke.modifiers.shift, window, cx);
+                cx.stop_propagation();
+            } else if (ev.keystroke.key == "delete" || ev.keystroke.key == "backspace")
+                && list_focused
+                && ev.keystroke.modifiers.number_of_modifiers() == 0
+            {
+                // Delete / Backspace in the note list moves the selected note(s) to 回收站.
+                this.delete_selected_notes(window, cx);
                 cx.stop_propagation();
             }
         }));
