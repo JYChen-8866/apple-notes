@@ -1380,11 +1380,27 @@ impl NotesApp {
     }
 
     /// 置顶备忘录 / 取消置顶备忘录.
-    pub fn note_menu_pin(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(i) = self.pinned.iter().position(|p| p == id) {
-            self.pinned.remove(i);
+    /// The notes an operation on `id` applies to: the whole multi-selection when `id` is part
+    /// of a multi-selection (>1), else just `id`.
+    pub fn batch_ids(&self, id: &str) -> Vec<String> {
+        if self.multi_selected.len() > 1 && self.multi_selected.iter().any(|x| x == id) {
+            self.multi_selected.clone()
         } else {
-            self.pinned.push(id.to_string());
+            vec![id.to_string()]
+        }
+    }
+
+    pub fn note_menu_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let ids = self.batch_ids(id);
+        let pin = !self.pinned.iter().any(|p| p == id);
+        for nid in ids {
+            if pin {
+                if !self.pinned.iter().any(|p| p == &nid) {
+                    self.pinned.push(nid);
+                }
+            } else {
+                self.pinned.retain(|p| p != &nid);
+            }
         }
         self.store.save_pinned(&self.pinned);
         self.note_menu = None;
@@ -1434,24 +1450,32 @@ impl NotesApp {
         self.new_note(window, cx);
     }
 
-    /// 复制备忘录: a copy of the file in the same folder — same title, so the file gets the
-    /// ` (2)` suffix — opened at once.
+    /// 复制备忘录: a copy of each selected note's file in its folder — same title, so the file
+    /// gets the ` (2)` suffix — the last copy opened at once.
     pub fn note_menu_duplicate(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.note_menu = None;
         self.flush_save(cx);
-        let Some(src) = self.notes.iter().find(|n| n.id == id).cloned() else { return };
-        let mut copy = src.clone();
-        copy.id = String::new();
-        copy.dirty = true;
-        copy.mtime = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Ok(new_id) = self.store.save(&copy) {
-            copy.id = new_id.clone();
-            // the title follows the file name (` (2)`)
-            copy.title = new_id.rsplit('/').next().unwrap_or(&new_id).trim_end_matches(".md").to_string();
-            copy.dirty = false;
-            self.notes.push(copy);
+        let ids = self.batch_ids(id);
+        let mut last_new: Option<String> = None;
+        for sid in ids {
+            let Some(src) = self.notes.iter().find(|n| n.id == sid).cloned() else { continue };
+            let mut copy = src.clone();
+            copy.id = String::new();
+            copy.dirty = true;
+            copy.mtime = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            if let Ok(new_id) = self.store.save(&copy) {
+                copy.id = new_id.clone();
+                copy.title = new_id.rsplit('/').next().unwrap_or(&new_id).trim_end_matches(".md").to_string();
+                copy.dirty = false;
+                self.notes.push(copy);
+                last_new = Some(new_id);
+            }
+        }
+        if let Some(new_id) = last_new {
             self.fp = self.store.fingerprint();
             self.selected = Some(new_id.clone());
+            self.multi_selected = vec![new_id];
+            self.multi_focus = self.selected.clone();
             self.editor_note = None;
             self.list_scroll.set_offset(point(px(0.), px(0.)));
             self.open_editor(window, cx);
@@ -1490,55 +1514,73 @@ impl NotesApp {
         cx.notify();
     }
 
-    /// 标签 ›: toggle a tag on the note (front matter `tags`; inline ones stay). Saves at once
-    /// and reloads the editor if the note is open.
+    /// 标签 ›: toggle a tag on the selected notes (front matter `tags`; inline ones stay).
+    /// Adding adds it to every selected note; removing removes it from every one that has it.
     pub fn note_menu_toggle_tag(&mut self, id: &str, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.notes.iter().position(|n| n.id == id) else { return };
-        let mut front = data::parse_tags_prop(&self.notes[idx].yaml);
-        if let Some(i) = front.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
-            front.remove(i);
-        } else {
-            front.push(tag.to_string());
+        let ids = self.batch_ids(id);
+        let Some(first_idx) = self.notes.iter().position(|n| n.id == id) else { return };
+        let removing = data::parse_tags_prop(&self.notes[first_idx].yaml).iter().any(|t| t.eq_ignore_ascii_case(tag));
+        let mut touched_open = false;
+        for sid in ids {
+            let Some(idx) = self.notes.iter().position(|n| n.id == sid) else { continue };
+            let mut front = data::parse_tags_prop(&self.notes[idx].yaml);
+            if removing {
+                front.retain(|t| !t.eq_ignore_ascii_case(tag));
+            } else if !front.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                front.push(tag.to_string());
+            }
+            let yaml = data::yaml_with_tags(&self.notes[idx].yaml, &front);
+            self.notes[idx].yaml = yaml;
+            self.notes[idx].refresh_tags();
+            let note = self.notes[idx].clone();
+            if self.store.save(&note).is_ok() {
+                self.notes[idx].dirty = false;
+                self.fp = self.store.fingerprint();
+            }
+            if self.selected.as_deref() == Some(sid.as_str()) {
+                touched_open = true;
+            }
         }
-        let yaml = data::yaml_with_tags(&self.notes[idx].yaml, &front);
-        self.notes[idx].yaml = yaml;
-        self.notes[idx].refresh_tags();
-        let note = self.notes[idx].clone();
-        if self.store.save(&note).is_ok() {
-            self.notes[idx].dirty = false;
-            self.fp = self.store.fingerprint();
-        }
-        if self.editor_note.as_deref() == Some(id) || self.selected.as_deref() == Some(id) {
+        if touched_open {
             self.editor_note = None;
             self.open_editor(window, cx);
         }
+        self.note_menu = None;
         cx.notify();
     }
 
-    /// 移动到 ›: move the note's file into a folder directory; follows when it is open.
+    /// 移动到 ›: move every selected note's file into a folder directory; the open note follows.
     pub fn note_menu_move(&mut self, id: &str, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.note_menu = None;
-        if self.pending_save.as_deref() == Some(id) {
-            self.flush_save(cx);
-        }
-        let Some(idx) = self.notes.iter().position(|n| n.id == id) else { return };
-        let note = self.notes[idx].clone();
-        if let Ok(new_id) = self.store.move_note(&note, dir) {
-            if new_id != self.notes[idx].id {
-                self.notes[idx].id = new_id.clone();
-                self.notes[idx].dir = dir.to_string();
-                if let Some(pi) = self.pinned.iter().position(|p| p == id) {
-                    self.pinned[pi] = new_id.clone();
-                    self.store.save_pinned(&self.pinned);
+        let ids = self.batch_ids(id);
+        self.flush_save(cx);
+        let mut touched_open = false;
+        for sid in ids {
+            let Some(idx) = self.notes.iter().position(|n| n.id == sid) else { continue };
+            let note = self.notes[idx].clone();
+            if let Ok(new_id) = self.store.move_note(&note, dir) {
+                if new_id != self.notes[idx].id {
+                    self.notes[idx].id = new_id.clone();
+                    self.notes[idx].dir = dir.to_string();
+                    if let Some(pi) = self.pinned.iter().position(|p| p == &sid) {
+                        self.pinned[pi] = new_id.clone();
+                        self.store.save_pinned(&self.pinned);
+                    }
+                    if self.selected.as_deref() == Some(sid.as_str()) {
+                        self.selected = Some(new_id.clone());
+                        touched_open = true;
+                    }
+                    if let Some(pos) = self.multi_selected.iter().position(|x| x == &sid) {
+                        self.multi_selected[pos] = new_id;
+                    }
                 }
-                if self.selected.as_deref() == Some(id) {
-                    self.selected = Some(new_id.clone());
-                }
-                self.editor_note = None;
-                self.fp = self.store.fingerprint();
-                self.open_editor(window, cx);
             }
         }
+        if touched_open {
+            self.editor_note = None;
+            self.open_editor(window, cx);
+        }
+        self.fp = self.store.fingerprint();
         cx.notify();
     }
 
@@ -3032,6 +3074,27 @@ impl NotesApp {
         let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else { return };
         let path = self.store.root.join(&note.id);
         if let Err(e) = crate::share::share(window, &[path.as_path()], anchor) {
+            eprintln!("分享失败：{e}");
+            self.library_msg = Some(format!("分享失败：{e}"));
+        }
+        cx.notify();
+    }
+
+    /// Share several notes' files through the system share sheet (multi-selection 共享备忘录).
+    pub fn share_notes(&mut self, ids: &[String], anchor: Option<(f32, f32)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_save(cx);
+        let paths: Vec<std::path::PathBuf> = self
+            .notes
+            .iter()
+            .filter(|n| ids.contains(&n.id))
+            .map(|n| self.store.root.join(&n.id))
+            .filter(|p| p.is_file())
+            .collect();
+        let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+        if refs.is_empty() {
+            return;
+        }
+        if let Err(e) = crate::share::share(window, &refs, anchor) {
             eprintln!("分享失败：{e}");
             self.library_msg = Some(format!("分享失败：{e}"));
         }

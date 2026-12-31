@@ -790,9 +790,10 @@ fn note_menu_layer(this: &NotesApp, m: &crate::app::NoteMenu, window: &mut Windo
         cx.listener(|this, ev: &ClickEvent, window, cx| {
             let id = this.note_menu.as_ref().map(|m| m.note_id.clone());
             let p = ev.position();
+            let ids = id.as_ref().map(|id| this.batch_ids(id)).unwrap_or_default();
             this.note_menu_close(cx);
-            if let Some(id) = id {
-                this.share_note_id(&id, Some((f32::from(p.x), f32::from(p.y))), window, cx);
+            if !ids.is_empty() {
+                this.share_notes(&ids, Some((f32::from(p.x), f32::from(p.y))), window, cx);
             }
         }),
     ), cx));
