@@ -4,7 +4,7 @@
 use super::core::{self, Pos, TITLE, Unit};
 use super::drag::{Flow, Shift};
 use crate::rich_text::text::{LayoutCache, RichTextElement, TextSpec};
-use super::view::{BoundsMap, EditorState, Menu};
+use super::view::{BoundsMap, EditorEvent, EditorState, Menu};
 use crate::model::*;
 use crate::editor_theme::{self as theme, Theme, craft};
 use crate::editor_ui::{TipExt, icon};
@@ -1190,6 +1190,19 @@ impl R<'_> {
                     e.changed_preserving_viewport(window, cx);
                 }),
             );
+        let run_btn = {
+            let run_lang = lang.to_string();
+            let run_code = text.clone();
+            header_btn("code-run")
+                .child(crate::l10n::tr("▶ 运行", "▶ Run"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(EditorEvent::RunCode { block_id: id.0, lang: run_lang.clone(), code: run_code.clone() });
+                    }),
+                )
+        };
         let border = if menu_on {
             Theme::code_hover_ring()
         } else if selected {
@@ -1246,6 +1259,7 @@ impl R<'_> {
                             .items_center()
                             .gap(px(17.))
                             .when(!editing && !lang_open, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
+                            .child(run_btn)
                             .child(lang_btn)
                             .when(!folded, |d| {
                                 d.child(
@@ -3190,6 +3204,19 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                     e.changed_preserving_viewport(window, cx);
                 }),
             );
+        let run_btn = {
+            let run_lang = lang.to_string();
+            let run_code = text.clone();
+            header_btn("code-run")
+                .child(crate::l10n::tr("▶ 运行", "▶ Run"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(EditorEvent::RunCode { block_id: id.0, lang: run_lang.clone(), code: run_code.clone() });
+                    }),
+                )
+        };
         let border = if menu_on {
             Theme::code_hover_ring()
         } else if selected {
@@ -3230,6 +3257,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                             .items_center()
                             .gap(px(17.))
                             .when(!editing && !lang_open, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
+                            .child(run_btn)
                             .child(lang_btn)
                             .when(!folded, |d| {
                                 d.child(

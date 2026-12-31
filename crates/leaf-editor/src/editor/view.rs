@@ -27,6 +27,8 @@ const BLINK_FOR: Duration = Duration::from_secs(10);
 
 pub enum EditorEvent {
     Changed,
+    /// 运行 on a code block's header: the host runs this code on its configured runner.
+    RunCode { block_id: u64, lang: String, code: String },
     /// An Obsidian `.base`'s table (#498): rows made, renamed or deleted, for the library to do as a
     /// folder table's are (`folder_table.rs`), in folder `.0`.
     FolderOps(std::path::PathBuf, Entity<crate::table::BaseState>, Vec<crate::fdl_core::table::folder::Change>),

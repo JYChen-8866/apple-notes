@@ -66,3 +66,5 @@ pub const AI_SUMMARY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="
 pub const AI_POINTS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M9 7h11"/><path d="M9 12h11"/><path d="M9 17h11"/><circle cx="4.6" cy="7" r="1.1" fill="#000" stroke="none"/><circle cx="4.6" cy="12" r="1.1" fill="#000" stroke="none"/><circle cx="4.6" cy="17" r="1.1" fill="#000" stroke="none"/></svg>"##;
 pub const AI_ROWS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17"/><path d="M3.5 14.5h17"/></svg>"##;
 pub const AI_PEN: &str = include_str!("../crates/leaf-ui/assets/icons/pen-line.svg");
+
+pub const SET_CODE: &str = include_str!("../crates/leaf-ui/assets/icons/code.svg");

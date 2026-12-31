@@ -332,18 +332,20 @@ pub enum SettingsPage {
     Editing,
     Library,
     Ai,
+    Runner,
     Shortcuts,
     About,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 6] = [SettingsPage::Appearance, SettingsPage::Editing, SettingsPage::Library, SettingsPage::Ai, SettingsPage::Shortcuts, SettingsPage::About];
+    pub const ALL: [SettingsPage; 7] = [SettingsPage::Appearance, SettingsPage::Editing, SettingsPage::Library, SettingsPage::Ai, SettingsPage::Runner, SettingsPage::Shortcuts, SettingsPage::About];
     pub fn title(self) -> &'static str {
         match self {
             SettingsPage::Appearance => "外观",
             SettingsPage::Editing => "编辑",
             SettingsPage::Library => "文档库",
             SettingsPage::Ai => "AI 助手",
+            SettingsPage::Runner => "代码运行",
             SettingsPage::Shortcuts => "快捷键",
             SettingsPage::About => "关于",
         }
@@ -354,6 +356,7 @@ impl SettingsPage {
             SettingsPage::Editing => crate::icons::SET_EDITING,
             SettingsPage::Library => crate::icons::FOLDER,
             SettingsPage::Ai => crate::icons::PEN,
+            SettingsPage::Runner => crate::icons::SET_CODE,
             SettingsPage::Shortcuts => crate::icons::SET_SHORTCUTS,
             SettingsPage::About => crate::icons::SET_ABOUT,
         }
@@ -2423,6 +2426,10 @@ impl NotesApp {
                     this.open_search_dialog(q, window, cx);
                     return;
                 }
+                if let leaf_editor::EditorEvent::RunCode { block_id, lang, code } = ev {
+                    this.run_code_block_with(*block_id, lang.clone(), code.clone(), cx);
+                    return;
+                }
                 if matches!(ev, leaf_editor::EditorEvent::Changed) {
                     let (md, props, title) = {
                         let ed = editor.read(cx);
@@ -2466,7 +2473,7 @@ impl NotesApp {
         self.flush_save(cx);
         let cfg = self.runner_cfg.clone().effective();
         if !cfg.enabled {
-            self.run_panel = Some(RunPanel::error(0, String::new(), "代码运行未启用（设置 › AI 助手 › 代码运行）"));
+            self.run_panel = Some(RunPanel::error(0, String::new(), "代码运行未启用（设置 › 代码运行）"));
             cx.notify();
             return;
         }
@@ -2500,6 +2507,22 @@ impl NotesApp {
         }
         self.start_run(block_id, lang, code, cfg, cx);
         let _ = window;
+    }
+
+    /// Run the code block's ▶ 运行 header button emitted `EditorEvent::RunCode`.
+    pub fn run_code_block_with(&mut self, block_id: u64, lang: String, code: String, cx: &mut Context<Self>) {
+        let cfg = self.runner_cfg.clone().effective();
+        if !cfg.enabled {
+            self.run_panel = Some(RunPanel::error(block_id, lang, "代码运行未启用（设置 › 代码运行）"));
+            cx.notify();
+            return;
+        }
+        if lang.trim().is_empty() {
+            self.run_panel = Some(RunPanel::error(block_id, lang, "代码块没有标注语言（如 ```python）"));
+            cx.notify();
+            return;
+        }
+        self.start_run(block_id, lang, code, cfg, cx);
     }
 
     fn start_run(&mut self, block_id: u64, lang: String, code: String, cfg: RunnerConfig, cx: &mut Context<Self>) {

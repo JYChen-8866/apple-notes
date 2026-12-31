@@ -2569,6 +2569,7 @@ fn settings_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesAp
         SettingsPage::Editing => set_page_editing(cx),
         SettingsPage::Library => set_page_library(this, window, cx),
         SettingsPage::Ai => set_page_ai(this, window, cx),
+        SettingsPage::Runner => set_page_runner(this, window, cx),
         SettingsPage::Shortcuts => set_page_shortcuts(this, cx),
         SettingsPage::About => set_page_about(this),
     };
@@ -4657,6 +4658,68 @@ fn attach_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp
 }
 
 
+/// 设置 › 代码运行: the self-hosted runner service used by code blocks' ▶ 运行 / 更多 › 运行代码块.
+fn set_page_runner(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let enabled = this.runner_cfg.enabled;
+    let t = this.runner_cfg.timeout_ms;
+    let t_idx = if t <= 5000 { 0 } else if t <= 10000 { 1 } else { 2 };
+    let url_focused = input_focused(&this.runner_url_input, window, cx);
+    let token_focused = input_focused(&this.runner_token_input, window, cx);
+    let rows = vec![
+        set_row(
+            "启用代码运行",
+            Some("关闭后代码块上的「▶ 运行」和 更多 › 运行代码块 都不可用。".to_string()),
+            set_switch("runner-enabled", enabled).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                this.runner_cfg.enabled = !this.runner_cfg.enabled;
+                this.runner_cfg.save(&this.store.root);
+                cx.notify();
+            })),
+        ),
+        set_row(
+            "Runner URL",
+            Some("自建 apple-notes-runner 的地址，例如 http://47.92.217.191:50002；环境变量 APPLE_NOTES_RUNNER_URL 可覆盖。".to_string()),
+            ai_set_field("runner-url", &this.runner_url_input, url_focused, 260.),
+        ),
+        set_row(
+            "Runner Token",
+            Some("与服务器 RUNNER_TOKEN 一致的 Bearer Token；环境变量 APPLE_NOTES_RUNNER_TOKEN 可覆盖。".to_string()),
+            ai_set_field("runner-token", &this.runner_token_input, token_focused, 260.),
+        ),
+        set_row(
+            "超时",
+            Some("单次运行的最长时间（服务器端上限 30 秒）。".to_string()),
+            set_segmented(
+                "runner-timeout",
+                &["5 秒", "10 秒", "30 秒"],
+                t_idx,
+                |this, i, cx| {
+                    this.runner_cfg.timeout_ms = [5000u64, 10000, 30000][i];
+                    this.runner_cfg.save(&this.store.root);
+                    cx.notify();
+                },
+                cx,
+            ),
+        ),
+    ];
+    let _ = window;
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(32.))
+        .child(set_group("set-group-runner", Some("远程代码运行"), rows))
+        .child(set_group(
+            "set-group-runner-about",
+            None,
+            vec![set_row(
+                "使用方式",
+                Some("把光标放进代码块（python / bash / node），点代码块标题栏的「▶ 运行」或工具栏 更多 › 运行代码块；结果流式显示在文档左下角，可停止、关闭或「插入结果」。只发送代码块文本给 Runner；AI 生成的代码不会自动运行。".to_string()),
+                div(),
+            )],
+        ))
+        .into_any_element()
+}
+
 /* ═══════════════════════════ AI 助手 panel ═══════════════════════════ */
 
 fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
@@ -5093,16 +5156,6 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
                 },
                 cx,
             ),
-        ),
-        set_row(
-            "Runner URL（代码运行）",
-            Some("自建 apple-notes-runner 的地址；在代码块内用 更多 › 运行代码块 执行（python / bash / node），结果流式显示在左下角。环境变量 APPLE_NOTES_RUNNER_URL 可覆盖。".to_string()),
-            ai_set_field("runner-url", &this.runner_url_input, input_focused(&this.runner_url_input, window, cx), 240.),
-        ),
-        set_row(
-            "Runner Token",
-            Some("与 runner 的 RUNNER_TOKEN 一致（Bearer）。环境变量 APPLE_NOTES_RUNNER_TOKEN 可覆盖。".to_string()),
-            ai_set_field("runner-token", &this.runner_token_input, input_focused(&this.runner_token_input, window, cx), 240.),
         ),
     ];
     div()
