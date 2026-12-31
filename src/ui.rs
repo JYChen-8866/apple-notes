@@ -446,17 +446,18 @@ fn ctx_menu_layer(this: &NotesApp, m: &crate::app::CtxMenu, window: &mut Window,
         SidebarTarget::Builtin(f) => f.smart_id().is_some(),
         SidebarTarget::Extra(i) => this.extra_folders.get(i).is_some_and(|e| e.is_smart()),
     };
+    // Built-in virtual views (iCloud 全部) have nothing to delete; 快速备忘录 / 备忘录 are real
+    // folders and can be deleted (their notes go to the trash).
+    let deletable = !matches!(m.target, SidebarTarget::Builtin(FolderId::All));
     let menu_w = if smart { 188.0 } else { 150.0 };
-    let n_items = if smart { 5 } else { 4 };
-    let n_seps = if smart { 2 } else { 1 };
+    let (n_items, n_seps, first_sep_rows) = if smart { (5, 2, 2) } else if deletable { (4, 1, 2) } else { (3, 1, 1) };
     // Renaming replaces the first 28px row with the field's 34px box (6px of margin round it).
     let menu_h = 10.0 + 28.0 * n_items as f32 + 9.0 * n_seps as f32 + if smart && m.renaming.is_some() { 6.0 } else { 0.0 };
     let mx = m.x.clamp(6.0, (vw - menu_w - 6.0).max(6.0));
     let my = m.y.clamp(6.0, (vh - menu_h - 6.0).max(6.0));
     // Where the two › rows sit (for the fly-out).
     let first_y = my + 5.0;
-    // Both menus now have two rows before the first separator (新建/删除, 重命名/删除).
-    let (sort_y, group_y) = (first_y + 28.0 * 2.0 + 9.0, first_y + 28.0 * 3.0 + 9.0);
+    let (sort_y, group_y) = (first_y + 28.0 * first_sep_rows as f32 + 9.0, first_y + 28.0 * (first_sep_rows + 1) as f32 + 9.0);
 
     let sep = || div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(ca(0x000000, 0.09));
     let card = || {
@@ -539,15 +540,17 @@ fn ctx_menu_layer(this: &NotesApp, m: &crate::app::CtxMenu, window: &mut Window,
             )
             .on_hover(cx.listener(|this, hovered: &bool, _w, cx| if *hovered { this.ctx_clear_sub(cx); })),
         );
-        menu = menu.child(
-            ctx_item(
-                "ctx-delete",
-                "删除文件夹".to_string(),
-                false,
-                cx.listener(|this, _: &ClickEvent, window, cx| this.ctx_delete_folder(window, cx)),
-            )
-            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| if *hovered { this.ctx_clear_sub(cx); })),
-        );
+        if deletable {
+            menu = menu.child(
+                ctx_item(
+                    "ctx-delete",
+                    "删除文件夹".to_string(),
+                    false,
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.ctx_delete_folder(window, cx)),
+                )
+                .on_hover(cx.listener(|this, hovered: &bool, _w, cx| if *hovered { this.ctx_clear_sub(cx); })),
+            );
+        }
         menu = menu.child(sep());
         menu = menu.child(ctx_sub_item("ctx-sort", "排序方式", CtxSub::Sort, cx));
         menu = menu.child(ctx_sub_item("ctx-group", "按日期分组", CtxSub::Group, cx));

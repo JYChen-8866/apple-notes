@@ -1760,6 +1760,18 @@ impl NotesApp {
                     if self.folder == f && self.selected_extra.is_none() && self.tag.is_empty() && self.query.is_empty() {
                         self.set_folder(FolderId::Memo, window, cx);
                     }
+                } else if f == FolderId::Memo || f == FolderId::Quick {
+                    // Real built-in folders under iCloud: move the folder (and its notes) into the
+                    // trash as one folder entry (trash_folder moves the directory itself).
+                    let dir = if f == FolderId::Memo { "iCloud/备忘录" } else { "快速备忘录" };
+                    self.delete_folder_notes(dir, cx);
+                    let _ = self.store.delete_folder(dir);
+                    self.fp = self.store.fingerprint();
+                    if self.selected.as_ref().is_some_and(|id| !self.notes.iter().any(|n| &n.id == id)) {
+                        self.selected = self.view_notes().first().map(|n| n.id.clone());
+                        self.editor_note = None;
+                        self.open_editor(window, cx);
+                    }
                 }
             }
             _ => {}
