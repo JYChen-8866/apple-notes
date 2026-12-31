@@ -2595,7 +2595,7 @@ fn settings_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesAp
     }
 
     let body: AnyElement = match page {
-        SettingsPage::Appearance => set_page_appearance(cx),
+        SettingsPage::Appearance => set_page_appearance(this, window, cx),
         SettingsPage::Editing => set_page_editing(cx),
         SettingsPage::Library => set_page_library(this, window, cx),
         SettingsPage::Ai => set_page_ai(this, window, cx),
@@ -2727,7 +2727,7 @@ fn trash_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
     )
 }
 
-fn set_page_appearance(cx: &mut Context<NotesApp>) -> AnyElement {
+fn set_page_appearance(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
     let p = leaf_editor::prefs::prefs();
     let idx = |v: &str, opts: &[&str]| opts.iter().position(|o| *o == v).unwrap_or(1);
     let doc_rows = vec![
@@ -2764,6 +2764,17 @@ fn set_page_appearance(cx: &mut Context<NotesApp>) -> AnyElement {
                 this.set_pref(|p| p.title_size = ["", "small", "hidden"][i].to_string(), cx)
             }, cx),
         ),
+        set_row(
+            "表情样式",
+            Some("Fluent：常用表情在 macOS / Windows / Linux 画得一样，其余仍用系统表情；系统：全部使用系统 emoji。".to_string()),
+            set_segmented("set-emoji-style", &["Fluent", "系统"], usize::from(p.emoji_style == "system"), |this, i, cx| {
+                this.set_pref(|p| p.emoji_style = ["", "system"][i].to_string(), cx);
+            }, cx),
+        ),
+        set_row("文档字体", Some("正文使用的字体族；留空为默认（Quiet.md 同款：可选系统已安装字体）。".to_string()), ai_set_field("set-font-doc", &this.font_doc_input, input_focused(&this.font_doc_input, window, cx), 230.)),
+        set_row("界面字体", Some("设置、侧边栏、工具栏等界面文字的字体族；留空为默认。".to_string()), ai_set_field("set-font-ui", &this.font_ui_input, input_focused(&this.font_ui_input, window, cx), 230.)),
+        set_row("代码字体", Some("代码块与等宽文字使用的字体族；留空为默认。".to_string()), ai_set_field("set-font-code", &this.font_code_input, input_focused(&this.font_code_input, window, cx), 230.)),
+        set_row("第二字体", Some("正文缺字时的回退字体族；留空为默认。".to_string()), ai_set_field("set-font-fallback", &this.font_fallback_input, input_focused(&this.font_fallback_input, window, cx), 230.)),
     ];
     let outline_rows = vec![
         set_row(

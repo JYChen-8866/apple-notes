@@ -507,6 +507,11 @@ pub struct NotesApp {
     ai_rx: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<StreamEvent>>>>,
     ai_cancel: Arc<AtomicBool>,
     ai_task: Option<Task<()>>,
+    /// 设置 › 外观 › 字体 text fields (document / interface / code / fallback family).
+    pub font_doc_input: Entity<InputState>,
+    pub font_ui_input: Entity<InputState>,
+    pub font_code_input: Entity<InputState>,
+    pub font_fallback_input: Entity<InputState>,
     /// 设置 › AI 助手 text fields.
     pub ai_base_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
@@ -557,6 +562,7 @@ impl NotesApp {
         app_prefs.doc_props = false;
         app_prefs.doc_info = false;
         leaf_editor::prefs::apply(app_prefs.clone());
+        leaf_editor::emoji_style::apply(cx);
         if cleaned {
             if let Some(dir) = prefs_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -637,6 +643,29 @@ impl NotesApp {
         })
         .detach();
 
+        let mk_font_input = |window: &mut Window, cx: &mut Context<NotesApp>, value: &str, ph: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(value.to_string()));
+        let font_doc_input = mk_font_input(window, cx, &app_prefs.doc_family, "默认（文档字体，如 PingFang SC）");
+        let font_ui_input = mk_font_input(window, cx, &app_prefs.ui_family, "默认（界面字体）");
+        let font_code_input = mk_font_input(window, cx, &app_prefs.code_family, "默认（代码字体，如 Menlo）");
+        let font_fallback_input = mk_font_input(window, cx, &app_prefs.fallback_family, "默认（第二字体 / 回退字体）");
+        macro_rules! font_sub {
+            ($input:ident, $field:ident) => {{
+                cx.subscribe_in(&$input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
+                    if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                        let v = input.read(cx).value().trim().to_string();
+                        if v != this.prefs.$field {
+                            this.set_pref(|p| p.$field = v, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+                .detach();
+            }};
+        }
+        font_sub!(font_doc_input, doc_family);
+        font_sub!(font_ui_input, ui_family);
+        font_sub!(font_code_input, code_family);
+        font_sub!(font_fallback_input, fallback_family);
         let runner_cfg = RunnerConfig::load(&store.root);
         let runner_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8790").clean_on_escape().default_value(runner_cfg.url.clone()));
         cx.subscribe_in(&runner_url_input, window, |this: &mut NotesApp, input, ev: &InputEvent, _w, cx| {
@@ -737,6 +766,10 @@ impl NotesApp {
             ai_base_input,
             ai_model_input,
             ai_key_input,
+            font_doc_input,
+            font_ui_input,
+            font_code_input,
+            font_fallback_input,
             quick_capture: None,
             note_meta: store.load_note_meta(),
             runner_cfg,
@@ -1428,6 +1461,11 @@ impl NotesApp {
 
     /// 删除 (from the note menu): the file goes to `.apple-notes/trash/`; selection moves on.
     pub fn note_menu_delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // With a multi-selection, 删除 on a selected note deletes every selected note.
+        if self.multi_selected.len() > 1 && self.multi_selected.iter().any(|x| x == id) {
+            self.delete_selected_notes(window, cx);
+            return;
+        }
         self.note_menu = None;
         let was_selected = self.selected.as_deref() == Some(id);
         if self.pending_save.as_deref() == Some(id) {
@@ -2158,6 +2196,8 @@ impl NotesApp {
             let _ = std::fs::write(&path, t);
         }
         leaf_editor::prefs::apply(self.prefs.clone());
+        leaf_editor::emoji_style::apply(cx);
+        cx.refresh_windows();
         if let Some(ed) = &self.editor {
             ed.update(cx, |_, cx| cx.notify());
         }
