@@ -45,7 +45,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/l10n");
     if web { let lists: Vec<(&str, Vec<(&str, &str)>)> = strings::LANGS.iter().enumerate().map(|(i, code)| (*code, strings::of(i).collect())).collect(); languages(&lists.iter().map(|(c, l)| (*c, l.as_slice())).collect::<Vec<_>>()); }
     // rc.exe comes with the MSVC toolchain; the windows-gnu target is only type-checked (CI's quick job), never shipped.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") { windows_resources(); }
+    // The resource is linked into Quiet's own `quiet_md` binary: a library-only consumer (apple-notes)
+    // has no such bin target, and cargo rejects `rustc-link-arg-bin=quiet_md` there.
+    let has_own_bin = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/main.rs").exists();
+    if has_own_bin && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") { windows_resources(); }
 }
 
 fn windows_resources() {
