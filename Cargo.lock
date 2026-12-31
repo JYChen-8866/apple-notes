@@ -331,12 +331,17 @@ name = "apple-notes"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "core-graphics",
  "gpui-kit",
  "gpui_platform_ios",
  "leaf-editor",
  "objc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

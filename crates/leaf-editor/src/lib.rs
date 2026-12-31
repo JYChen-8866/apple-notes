@@ -18,5 +18,5 @@ pub mod embed;
 pub use editor::{Editor, EditorEvent, EditorState, Features};
 pub use editor::menus::SlashKind;
 pub use editor::view::Mark;
-pub use embed::{bind_keys, init, lang_from, library_root, set_dark, set_language, set_root, set_theme_css, NoteAlert, PageWidth, ReminderEdit};
+pub use embed::{bind_keys, init, lang_from, library_root, set_dark, set_language, set_root, set_theme_css, NoteAlert, PageWidth, ReminderEdit, SelectionMode, SelectionSnapshot, SnapshotBlock};
 pub use fdl_core::model::{BlockKind, ColorName};

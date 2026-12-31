@@ -545,3 +545,231 @@ mod persist {
         }
     }
 }
+
+/* ─────────────────────────── 宿主 AI 选区 API ─────────────────────────── */
+
+use crate::fdl_core::editor::core::{DropPlace, Pos, Selection, TITLE};
+use crate::model::{Block, BlockId, BlockKind};
+
+/// What the AI target is: whole blocks, a text range inside one block, or the caret's block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionMode {
+    WholeBlocks,
+    TextRange,
+    CaretBlock,
+}
+
+/// One selected block as sent to the host's AI assistant.
+#[derive(Clone, Debug)]
+pub struct SnapshotBlock {
+    pub id: u64,
+    /// A short type name (`heading 2`, `paragraph`, `todo`, `table`, …).
+    pub kind: String,
+    /// The block as Markdown (callouts / countdowns use the persistence encoding).
+    pub markdown: String,
+    /// Plain text of the block.
+    pub text: String,
+}
+
+/// What was selected when the assistant's target was captured.
+#[derive(Clone, Debug)]
+pub struct SelectionSnapshot {
+    pub blocks: Vec<SnapshotBlock>,
+    pub mode: SelectionMode,
+    /// For `TextRange`: the selected substring of the block.
+    pub range_text: Option<String>,
+    pub note_title: String,
+    /// Internal target: block ids (in document order) and, for `TextRange`, (block id, start, end).
+    pub block_ids: Vec<u64>,
+    pub text_range: Option<(u64, usize, usize)>,
+}
+
+fn block_kind_name(kind: &BlockKind) -> String {
+    match kind {
+        BlockKind::Text => "paragraph".into(),
+        BlockKind::Heading { level, .. } => format!("heading {level}"),
+        BlockKind::Bullet => "bullet".into(),
+        BlockKind::Ordered { .. } => "ordered list".into(),
+        BlockKind::Todo { done } => if *done { "todo (done)" } else { "todo" }.into(),
+        BlockKind::Code { lang, .. } => {
+            if lang.is_empty() { "code".into() } else { format!("code {lang}") }
+        }
+        BlockKind::Quote => "quote".into(),
+        BlockKind::Callout { .. } => "callout".into(),
+        BlockKind::Divider => "divider".into(),
+        BlockKind::Image { .. } => "image".into(),
+        BlockKind::Table(_) => "table".into(),
+        BlockKind::Grid => "grid".into(),
+        BlockKind::Column { .. } => "column".into(),
+        BlockKind::SubPageList => "subpage list".into(),
+        BlockKind::Html(_) => "html".into(),
+        BlockKind::Countdown(_) => "countdown".into(),
+        BlockKind::File(_) => "file".into(),
+        BlockKind::Embed { .. } => "embed".into(),
+        BlockKind::Board(_) => "whiteboard".into(),
+        _ => "block".into(),
+    }
+}
+
+fn export_block_markdown(b: &Block) -> String {
+    let mut doc = Document { blocks: vec![b.clone()], ..Default::default() };
+    persist::encode(&mut doc);
+    crate::markdown::export(&doc, &crate::markdown::Options { in_place: true, ..Default::default() }).text.trim_end().to_string()
+}
+
+impl EditorState {
+    /// The current selection (text range, caret block or whole-block selection) in a form the
+    /// host's AI assistant can send to a model and hand back to `apply_markdown_to_target`.
+    pub fn selection_snapshot(&self) -> SelectionSnapshot {
+        let core = &self.core;
+        let mut snap = SelectionSnapshot {
+            blocks: Vec::new(),
+            mode: SelectionMode::CaretBlock,
+            range_text: None,
+            note_title: core.doc.title.text.clone(),
+            block_ids: Vec::new(),
+            text_range: None,
+        };
+        let mut ids: Vec<BlockId> = Vec::new();
+        if core.block_sel.is_some() {
+            snap.mode = SelectionMode::WholeBlocks;
+            ids = core.selected_blocks();
+        } else {
+            let (a, h) = (core.sel.anchor, core.sel.head);
+            if core.sel.is_collapsed() {
+                snap.mode = SelectionMode::CaretBlock;
+                if a.block != TITLE && core.block(a.block).is_some() {
+                    ids.push(a.block);
+                }
+            } else if a.block == h.block && a.block != TITLE {
+                snap.mode = SelectionMode::TextRange;
+                let (mut lo, mut hi) = if a.offset <= h.offset { (a.offset, h.offset) } else { (h.offset, a.offset) };
+                if let Some(t) = core.text_of(a.block) {
+                    let len = t.text.len();
+                    lo = lo.min(len);
+                    hi = hi.min(len);
+                    while lo > 0 && !t.text.is_char_boundary(lo) { lo -= 1; }
+                    while hi < len && !t.text.is_char_boundary(hi) { hi += 1; }
+                    snap.range_text = Some(t.text[lo..hi].to_string());
+                    snap.text_range = Some((a.block.0, lo, hi));
+                    ids.push(a.block);
+                }
+            } else {
+                snap.mode = SelectionMode::WholeBlocks;
+                ids = core.selected_blocks();
+            }
+        }
+        for id in ids {
+            let Some(b) = core.block(id) else { continue };
+            if snap.block_ids.contains(&id.0) { continue; }
+            snap.block_ids.push(id.0);
+            snap.blocks.push(SnapshotBlock {
+                id: id.0,
+                kind: block_kind_name(&b.kind),
+                markdown: export_block_markdown(b),
+                text: b.text.plain_text(),
+            });
+        }
+        snap
+    }
+
+    /// The selection as Markdown (the blocks, or the selected substring for a text range).
+    pub fn selection_markdown(&self) -> String {
+        let snap = self.selection_snapshot();
+        if snap.mode == SelectionMode::TextRange {
+            if let Some(t) = &snap.range_text { return t.clone(); }
+        }
+        snap.blocks.iter().map(|b| b.markdown.as_str()).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Replace the captured target with `md` as one undo step. For a `TextRange` target the
+    /// selected substring is replaced (with inline Markdown rules); `whole_blocks` forces the
+    /// containing blocks to be replaced instead. Emits `EditorEvent::Changed` on success.
+    pub fn apply_markdown_to_target(
+        &mut self,
+        target: &SelectionSnapshot,
+        md: &str,
+        whole_blocks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ids: Vec<BlockId> = target.block_ids.iter().map(|id| BlockId(*id)).collect();
+        if ids.is_empty() {
+            return Err("没有可替换的选区：请先在笔记正文里选中内容".into());
+        }
+        if ids.iter().any(|id| self.core.block(*id).is_none()) {
+            return Err("原选区所在的块已被修改或删除，请重新选择".into());
+        }
+        let inline = target.mode == SelectionMode::TextRange && !whole_blocks && target.text_range.is_some();
+        self.core.begin_group();
+        let res: Result<(), String> = if inline {
+            let (bid, start, end) = target.text_range.unwrap();
+            let block = BlockId(bid);
+            match self.core.text_of(block) {
+                Some(t) if end <= t.text.len() && t.text.is_char_boundary(start) && t.text.is_char_boundary(end) => {
+                    self.core.block_sel = None;
+                    self.core.cell_sel = None;
+                    self.core.sel = Selection { anchor: Pos::new(block, start), head: Pos::new(block, end) };
+                    self.core.paste_markdown(md);
+                    Ok(())
+                }
+                _ => Err("选中的文字范围已失效，请重新选择".into()),
+            }
+        } else {
+            // Whole blocks: turn the block selection into an empty paragraph in place, then
+            // let paste_markdown parse and insert the new blocks there (one undo group).
+            self.core.select_blocks(ids[0], *ids.last().unwrap());
+            self.core.paste_over_block_sel();
+            self.core.paste_markdown(md);
+            Ok(())
+        };
+        self.core.end_group();
+        self.core.break_coalescing();
+        res?;
+        self.changed(window, cx);
+        Ok(())
+    }
+
+    /// Insert `md` as new blocks right after the target's last block (one undo step).
+    pub fn insert_markdown_after_target(
+        &mut self,
+        target: &SelectionSnapshot,
+        md: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ids: Vec<BlockId> = target.block_ids.iter().map(|id| BlockId(*id)).collect();
+        if ids.is_empty() {
+            return Err("没有可定位的选区".into());
+        }
+        if ids.iter().any(|id| self.core.block(*id).is_none()) {
+            return Err("原选区所在的块已被修改或删除，请重新选择".into());
+        }
+        let off = crate::fdl_core::paste::Off { bullet: false, ordered: false, todo: false, quote: false, code_divider: false, file: false, alt: false };
+        let blocks = crate::fdl_core::paste::markdown_to_blocks(md, off);
+        if blocks.is_empty() {
+            return Err("没有可插入的内容".into());
+        }
+        self.core.begin_group();
+        self.core.insert_blocks_at(blocks, *ids.last().unwrap(), DropPlace::After);
+        self.core.end_group();
+        self.core.break_coalescing();
+        self.changed(window, cx);
+        Ok(())
+    }
+
+    /// Replace the whole note body (title and front matter untouched) with `md` (one undo step).
+    pub fn replace_note_body_markdown(&mut self, md: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let ids: Vec<BlockId> = self.core.doc.blocks.iter().map(|b| b.id).collect();
+        self.core.begin_group();
+        if let (Some(first), Some(last)) = (ids.first().copied(), ids.last().copied()) {
+            self.core.select_blocks(first, last);
+            self.core.paste_over_block_sel();
+        }
+        self.core.paste_markdown(md);
+        self.core.end_group();
+        self.core.break_coalescing();
+        self.changed(window, cx);
+        Ok(())
+    }
+}

@@ -9,6 +9,7 @@ use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ai::{AiStatus, ToolStatus, UiItem};
 use crate::app::{AttachCmd, DlgMenu, FormatCmd, FilterRow, MenuKind, NewFolderDlg, NotesApp, PillState, PopoverKind, PopoverState, SettingsPage, ToolbarCmd, op_label, op_options, op_pill_w, CtxSub, GroupMode, SidebarTarget, SortMode, NoteSub, SearchDlg};
 use crate::data::{FolderId, MONTHS, Note};
 use crate::store::Store;
@@ -60,7 +61,8 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         .track_focus(&this.focus)
         // 文档内查找 / 查找和替换 (⌘F / ⇧⌘H): leaf-editor's own find box over the page.
         .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::FindInDoc, window, cx| this.find_in_doc(false, window, cx)))
-        .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::ReplaceInDoc, window, cx| this.find_in_doc(true, window, cx)));
+        .on_action(cx.listener(|this: &mut NotesApp, _: &leaf_editor::shell::ReplaceInDoc, window, cx| this.find_in_doc(true, window, cx)))
+        .on_action(cx.listener(|this: &mut NotesApp, _: &crate::app::ToggleAi, window, cx| this.toggle_ai(window, cx)));
     // The note list's edge drag: the column follows the pointer across the window.
     let weak = cx.entity().downgrade();
     root = root.on_drag_move::<ListResize>(move |ev: &DragMoveEvent<ListResize>, window, cx: &mut App| {
@@ -78,6 +80,10 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
     } else {
         root = root.child(list_panel(this, window, cx));
         root = root.child(editor_panel(this, window, cx));
+    }
+    // AI 助手 panel: floats over the right side of the editor (not in settings / trash views).
+    if this.ai_open && !this.settings_open && !this.trash_open {
+        root = root.child(ai_panel(this, window, cx));
     }
 
     if let Some(menu) = &this.menu {
@@ -215,6 +221,7 @@ pub fn root(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
         root = root.child(match pop.kind {
             PopoverKind::Format => format_popover(this, pop, cx),
             PopoverKind::Attach => attach_popover(this, pop, cx),
+            PopoverKind::Ai => ai_popover(this, pop, cx),
         });
     }
 
@@ -742,7 +749,14 @@ fn note_menu_layer(this: &NotesApp, m: &crate::app::NoteMenu, window: &mut Windo
         "共享备忘录".to_string(),
         Some(icons::SHARE),
         false,
-        cx.listener(|this, _: &ClickEvent, _w, cx| this.note_menu_close(cx)),
+        cx.listener(|this, ev: &ClickEvent, window, cx| {
+            let id = this.note_menu.as_ref().map(|m| m.note_id.clone());
+            let p = ev.position();
+            this.note_menu_close(cx);
+            if let Some(id) = id {
+                this.share_note_id(&id, Some((f32::from(p.x), f32::from(p.y))), window, cx);
+            }
+        }),
     ), cx));
     menu = menu.child(sep());
     menu = menu.child(
@@ -2544,6 +2558,7 @@ fn settings_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesAp
         SettingsPage::Appearance => set_page_appearance(cx),
         SettingsPage::Editing => set_page_editing(cx),
         SettingsPage::Library => set_page_library(this, window, cx),
+        SettingsPage::Ai => set_page_ai(this, window, cx),
         SettingsPage::Shortcuts => set_page_shortcuts(this, cx),
         SettingsPage::About => set_page_about(this),
     };
@@ -2818,7 +2833,7 @@ fn set_button(id: &'static str, label: &str, enabled: bool, primary: bool) -> St
 /// 设置 › 文档库: where the library folder lives and one button to move it into iCloud 云盘 (or
 /// back to 文稿). The notes are plain Markdown files, so iCloud Drive itself does the syncing.
 fn set_page_library(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
-    let _ = window;
+    let _ = &window;
     let in_cloud = Store::in_icloud_drive(&this.store.root);
     let drive = Store::icloud_drive();
     let pending = this.store.pending_downloads();
@@ -2866,12 +2881,33 @@ fn set_page_library(this: &NotesApp, window: &mut Window, cx: &mut Context<Notes
             div().flex_none().ui(13.0, 500.0).text_color(c(SET_MUTED)).child(format!("{pending} 个文件")),
         ));
     }
+    // Sharing: the whole library folder through the system share sheet (a shared iCloud Drive
+    // folder, when the library is in iCloud 云盘: everyone edits the plain .md files), and on
+    // macOS revealing it in Finder to share from there.
+    let mut share_ctrl = div().flex().items_center().gap(px(8.)).child(
+        set_button("set-library-share", "共享文件夹", true, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.share_library_folder(window, cx))),
+    );
+    #[cfg(target_os = "macos")]
+    {
+        share_ctrl = share_ctrl.child(
+            set_button("set-library-reveal", "在访达中显示", true, false)
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.reveal_library_in_finder(cx))),
+        );
+    }
+    let share_row = set_row(
+        "共享文档库",
+        Some("通过系统分享面板共享整个文档库文件夹（在 iCloud 云盘时可生成共享链接，对方加入后一起编辑其中的 .md 文件）；共享备忘录可在工具栏的分享按钮或笔记右键菜单里操作。".to_string()),
+        share_ctrl,
+    );
+    let _ = &window;
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(32.))
         .child(set_group("set-group-library", Some("存储位置"), rows))
+        .child(set_group("set-group-share", Some("共享"), vec![share_row]))
         .into_any_element()
 }
 
@@ -3991,7 +4027,7 @@ fn toolbar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_note(window, cx)))
         .child(icon_svg(icons::COMPOSE, 19., 19.));
 
-    // 格式 / 清单 / 表格 / 附件 / 标记 — 200 wide（窄时按可见图标数收窄）
+    // 格式 / 清单 / 表格 / 附件 / AI（intelegence）— 200 wide（窄时按可见图标数收窄）
     let mut pill1 = div()
         .relative()
         .flex_none()
@@ -4028,7 +4064,7 @@ fn toolbar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         ("tb-checklist", 49., 33., icons::CHECKLIST, 20., 20., 0.),
         ("tb-table", 87., 33., icons::TABLE, 19., 19., 0.),
         ("tb-attach", 125., 36., icons::PAPERCLIP, 19., 19., 0.),
-        ("tb-markup", 163., 33., icons::PEN, 20., 20., 0.),
+        ("tb-ai", 163., 33., icons::PEN, 20., 20., 0.),
     ];
     for (i, (id, left, bw, data, w, h, dy)) in icons.into_iter().enumerate() {
         if i < n_icons {
@@ -4045,9 +4081,9 @@ fn toolbar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
                 "tb-table" => tb_cmd_btn(id, left, bw, data, w, h, dy, cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toolbar_cmd(ToolbarCmd::Table, window, cx)
                 })),
-                // 标记：黄色高亮开关
-                "tb-markup" => tb_cmd_btn(id, left, bw, data, w, h, dy, cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.toolbar_cmd(ToolbarCmd::Markup, window, cx)
+                // intelegence 图标：AI 快捷菜单（校对/改写/友好/正式/简洁/摘要/要点/列表/表格/创作…）
+                "tb-ai" => tb_cmd_btn(id, left, bw, data, w, h, dy, cx.listener(|this, ev: &ClickEvent, window, cx| {
+                    this.open_popover(PopoverKind::Ai, f32::from(ev.position().x), window, cx)
                 })),
                 _ => tb_icon_btn(id, left, bw, data, w, h, dy),
             };
@@ -4101,6 +4137,10 @@ fn toolbar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.68))
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                        let p = ev.position();
+                        this.share_current_note(Some((f32::from(p.x), f32::from(p.y))), window, cx);
+                    }))
                     .child(icon_svg(icons::SHARE, 19., 19.)),
             )
             .child(
@@ -4497,4 +4537,527 @@ fn attach_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp
         .child(disabled("att-scan", icons::SCAN_DOC, 16., 16., "扫描文稿"))
         .child(disabled("att-draw", icons::SQUIGGLE, 16., 16., "添加速绘"))
         .into_any_element()
+}
+
+
+/* ═══════════════════════════ AI 助手 panel ═══════════════════════════ */
+
+fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let Some(sess) = this.ai_session.as_ref() else { return div().into_any_element() };
+    let vw = f32::from(window.viewport_size().width);
+    let w = if vw < 620.0 { (vw - 20.0).max(280.0) } else { 380.0 };
+    let running = matches!(sess.status, AiStatus::Thinking | AiStatus::Streaming | AiStatus::WaitingApproval);
+
+    // header
+    let mut header = div()
+        .flex_none()
+        .px(px(14.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(c(0xE6E6E8))
+        .child(div().flex_none().ui(14.0, 600.0).text_color(c(INK)).child("AI 助手"))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .ui(12.0, 400.0)
+                .text_color(c(0x6E6E73))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(sess.note_title.clone()),
+        )
+        .child(
+            div()
+                .id("ai-clear")
+                .flex_none()
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .ui(12.0, 500.0)
+                .text_color(c(0x4A4A4C))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xF0F0F2)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.ai_clear(cx)))
+                .child("新会话"),
+        )
+        .child(
+            div()
+                .id("ai-close")
+                .flex_none()
+                .size(px(22.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .ui(16.0, 400.0)
+                .text_color(c(0x6E6E73))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xF0F0F2)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.close_ai(cx)))
+                .child("×"),
+        );
+
+    // conversation
+    let mut items: Vec<AnyElement> = Vec::new();
+    for (i, it) in sess.ui.iter().enumerate() {
+        match it {
+            UiItem::User(text) => {
+                items.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .max_w(px(w - 56.))
+                                .rounded(px(12.))
+                                .bg(ca(0xFAAB1F, 0.16))
+                                .px(px(10.))
+                                .py(px(7.))
+                                .ui(13.0, 400.0)
+                                .line_height(px(19.0))
+                                .text_color(c(INK))
+                                .child(text.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UiItem::Assistant(text) => {
+                let mut col = div().w_full().flex().flex_col().gap(px(1.)).px(px(2.)).ui(13.0, 400.0).line_height(px(20.0)).text_color(c(INK));
+                if text.is_empty() {
+                    col = col.child(div().ui(12.0, 400.0).text_color(c(0x8E8E93)).child("…"));
+                } else {
+                    for line in text.split('\n') {
+                        if line.trim().is_empty() {
+                            col = col.child(div().h(px(6.)));
+                        } else {
+                            col = col.child(div().child(line.to_string()));
+                        }
+                    }
+                }
+                items.push(col.into_any_element());
+            }
+            UiItem::Error(msg) => {
+                items.push(
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .bg(ca(0xFF3B30, 0.08))
+                        .border_1()
+                        .border_color(ca(0xFF3B30, 0.22))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .ui(12.5, 400.0)
+                        .line_height(px(18.0))
+                        .text_color(c(0xB3261E))
+                        .child(msg.clone())
+                        .into_any_element(),
+                );
+            }
+            UiItem::Tool { call_id, summary, status, result, .. } => {
+                let (dot, status_text) = match status {
+                    ToolStatus::Running => (0xFAAB1F, "运行中…"),
+                    ToolStatus::WaitingApproval => (0xFAAB1F, "等待确认"),
+                    ToolStatus::Done => (0x34C759, "已完成"),
+                    ToolStatus::Rejected => (0x8E8E93, "已拒绝"),
+                    ToolStatus::Failed => (0xFF3B30, "失败"),
+                };
+                let mut card = div()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(c(0xF7F7F9))
+                    .border_1()
+                    .border_color(c(0xE7E7EA))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(c(dot)))
+                            .child(div().flex_1().min_w(px(0.)).ui(12.5, 500.0).text_color(c(INK)).child(summary.clone()))
+                            .child(div().flex_none().ui(11.0, 400.0).text_color(c(0x8E8E93)).child(status_text)),
+                    );
+                if !result.is_empty() {
+                    card = card.child(div().ui(11.5, 400.0).text_color(c(0x6E6E73)).child(result.clone()));
+                }
+                if *status == ToolStatus::WaitingApproval {
+                    if let Some(p) = sess.pending.as_ref().filter(|p| &p.call_id == call_id) {
+                        let mut pv = div()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(c(0xE4E4E6))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.));
+                        let mut lines = 0;
+                        for line in p.preview.lines() {
+                            if lines >= 14 {
+                                pv = pv.child(div().ui(11.0, 400.0).text_color(c(0x8E8E93)).child("…"));
+                                break;
+                            }
+                            pv = pv.child(div().ui(12.0, 400.0).line_height(px(17.0)).text_color(c(INK)).child(if line.is_empty() { " ".to_string() } else { line.to_string() }));
+                            lines += 1;
+                        }
+                        card = card.child(pv);
+                        let idx = i;
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .pt(px(2.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ai-reject-{idx}")))
+                                        .h(px(26.))
+                                        .px(px(10.))
+                                        .rounded(px(7.))
+                                        .bg(c(0xE7E7E7))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c(0xDDDDDD)))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.ai_reject(cx)))
+                                        .child(div().ui(12.5, 500.0).text_color(c(INK)).child("拒绝")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ai-approve-{idx}")))
+                                        .h(px(26.))
+                                        .px(px(12.))
+                                        .rounded(px(7.))
+                                        .bg(c(0xFAAB1F))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ai_approve(window, cx)))
+                                        .child(div().ui(12.5, 600.0).text_color(rgb(0xffffff)).child("应用")),
+                                ),
+                        );
+                    }
+                }
+                items.push(card.into_any_element());
+            }
+        }
+    }
+
+    let mut body = div()
+        .id("ai-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .track_scroll(&this.ai_scroll)
+        .flex()
+        .flex_col();
+    if items.is_empty() {
+        // Empty conversation: the hint sits in the middle of the chat area.
+        body = body.child(
+            div().flex_1().w_full().flex().items_center().justify_center().px(px(28.)).child(
+                div()
+                    .text_center()
+                    .ui(12.5, 400.0)
+                    .line_height(px(19.0))
+                    .text_color(c(0x6E6E73))
+                    .child("让 AI 改写、整理或新建笔记；写入前会请你确认。"),
+            ),
+        );
+    } else {
+        let mut list = div().w_full().flex().flex_col().gap(px(10.)).px(px(12.)).py(px(10.));
+        for it in items {
+            list = list.child(it);
+        }
+        let status_line = match sess.status {
+            AiStatus::Thinking => Some("正在思考…"),
+            AiStatus::Streaming => Some("正在生成…"),
+            AiStatus::WaitingApproval => Some("等待你确认写入操作"),
+            AiStatus::Cancelled => Some("已停止"),
+            _ => None,
+        };
+        if let Some(t) = status_line {
+            list = list.child(div().px(px(2.)).ui(11.5, 400.0).text_color(c(0x8E8E93)).child(t));
+        }
+        body = body.child(list);
+    }
+
+    // composer
+    let val = this.ai_input.read(cx).value().trim().to_string();
+    let focused = input_focused(&this.ai_input, window, cx);
+    let mut footer = div().flex_none().border_t_1().border_color(c(0xE6E6E8)).p(px(10.)).flex().items_center().gap(px(8.));
+    footer = footer.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(34.))
+            .rounded(px(10.))
+            .bg(rgb(0xffffff))
+            .when(focused, |d| d.border_2().border_color(c(0xF3C670)))
+            .when(!focused, |d| d.border_1().border_color(c(0xE4E4E6)))
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Input::new(&this.ai_input)
+                        .id("ai-input")
+                        .appearance(false)
+                        .bordered(false)
+                        .h(px(26.))
+                        .w_full()
+                        .px(px(0.))
+                        .text_size(px(13.0))
+                        .text_color(c(INK)),
+                ),
+            ),
+    );
+    if running {
+        footer = footer.child(
+            div()
+                .id("ai-stop")
+                .flex_none()
+                .h(px(34.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(c(0xE7E7E7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xDDDDDD)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.ai_stop(cx)))
+                .child(div().ui(13.0, 500.0).text_color(c(INK)).child("停止")),
+        );
+    } else {
+        let can = !val.is_empty();
+        footer = footer.child(
+            div()
+                .id("ai-send")
+                .flex_none()
+                .h(px(34.))
+                .px(px(14.))
+                .rounded(px(10.))
+                .bg(c(if can { 0xFAAB1F } else { 0xE7E7E7 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(can, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ai_send(window, cx)))
+                .child(div().ui(13.0, 600.0).text_color(if can { rgb(0xffffff) } else { rgb(0x8E8E93) }).child("发送")),
+        );
+    }
+
+    div()
+        .id("ai-panel")
+        .absolute()
+        .right(px(10.))
+        .top(px(58.))
+        .bottom(px(10.))
+        .w(px(w))
+        .rounded(px(16.))
+        .bg(rgb(0xffffff))
+        .border_1()
+        .border_color(c(0xE2E2E4))
+        .shadow(vec![BoxShadow { color: ca(0x000000, 0.18), offset: point(px(0.), px(10.)), blur_radius: px(34.), spread_radius: px(0.), inset: false }])
+        .occlude()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(header)
+        .child(body)
+        .child(footer)
+        .into_any_element()
+}
+
+/// A text field inside 设置 › AI 助手 (the settings filter's look).
+fn ai_set_field(id: &'static str, input: &Entity<InputState>, focused: bool, placeholder_w: f32) -> Div {
+    div()
+        .flex_none()
+        .w(px(placeholder_w))
+        .h(px(32.))
+        .rounded(px(10.))
+        .bg(rgb(0xffffff))
+        .when(focused, |d| d.border_2().border_color(c(0xF3C670)))
+        .when(!focused, |d| d.border_1().border_color(c(SET_BORDER)))
+        .flex()
+        .items_center()
+        .px(px(8.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(input)
+                    .id(id)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(24.))
+                    .w_full()
+                    .px(px(0.))
+                    .text_size(px(12.5))
+                    .text_color(c(SET_TEXT)),
+            ),
+        )
+}
+
+fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> AnyElement {
+    let provider = match this.ai_cfg.provider_kind() {
+        crate::ai::ProviderKind::Anthropic => 0,
+        crate::ai::ProviderKind::OpenAi => 1,
+    };
+    let enabled = this.ai_cfg.enabled;
+    let steps = this.ai_cfg.max_steps;
+    let step_idx = if steps <= 4 { 0 } else if steps <= 8 { 1 } else { 2 };
+    let base_focused = input_focused(&this.ai_base_input, window, cx);
+    let model_focused = input_focused(&this.ai_model_input, window, cx);
+    let key_focused = input_focused(&this.ai_key_input, window, cx);
+
+    let rows = vec![
+        set_row(
+            "启用 AI 助手",
+            Some("关闭后工具栏的 AI 按钮不可用，不发送任何请求。".to_string()),
+            set_switch("ai-enabled", enabled).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                this.ai_cfg.enabled = !this.ai_cfg.enabled;
+                this.ai_cfg.save(&this.store.root);
+                cx.notify();
+            })),
+        ),
+        set_row(
+            "模型服务",
+            Some("Anthropic Messages API，或任意 OpenAI 兼容的 chat/completions（本地模型、网关）。".to_string()),
+            set_segmented(
+                "ai-provider",
+                &["Anthropic", "OpenAI 兼容"],
+                provider,
+                |this, i, cx| {
+                    this.ai_cfg.provider = if i == 0 { "anthropic".into() } else { "openai".into() };
+                    this.ai_cfg.save(&this.store.root);
+                    cx.notify();
+                },
+                cx,
+            ),
+        ),
+        set_row(
+            "Base URL",
+            Some("留空使用默认地址；OpenAI 兼容请包含 /v1，例如 http://127.0.0.1:11434/v1。".to_string()),
+            ai_set_field("ai-base", &this.ai_base_input, base_focused, 240.),
+        ),
+        set_row(
+            "模型",
+            Some("例如 claude-sonnet-5-6、gpt-4o-mini 或本地模型名。".to_string()),
+            ai_set_field("ai-model", &this.ai_model_input, model_focused, 240.),
+        ),
+        set_row(
+            "API Key",
+            Some("保存在本机应用目录的 ai.json；也可用环境变量 APPLE_NOTES_AI_API_KEY 覆盖（不会写入文件）。".to_string()),
+            ai_set_field("ai-key", &this.ai_key_input, key_focused, 240.),
+        ),
+        set_row(
+            "最大步数",
+            Some("每轮用户请求最多调用模型的次数（工具调用会消耗一步）。".to_string()),
+            set_segmented(
+                "ai-steps",
+                &["4", "8", "12"],
+                step_idx,
+                |this, i, cx| {
+                    this.ai_cfg.max_steps = [4u32, 8, 12][i];
+                    this.ai_cfg.save(&this.store.root);
+                    cx.notify();
+                },
+                cx,
+            ),
+        ),
+    ];
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(32.))
+        .child(set_group("set-group-ai", None, rows))
+        .child(set_group(
+            "set-group-ai-about",
+            None,
+            vec![set_row(
+                "工作方式",
+                Some("AI 助手会用工具读取当前笔记与选区、搜索/列出/读取整个笔记库，写操作（替换选区、插入、改写整篇、新建笔记）都会先在对话里显示预览并等待你点「应用」。修改当前笔记可一步 ⌘Z 撤销。".to_string()),
+                div(),
+            )],
+        ))
+        .into_any_element()
+}
+
+
+/// AI 快捷菜单 under the toolbar's intelegence icon: 校对 / 改写 tiles, style presets
+/// (友好 / 正式 / 简洁), transforms (摘要 / 要点 / 列表 / 表格) and 创作… (free-form prompt).
+fn ai_popover(_this: &NotesApp, pop: PopoverState, cx: &mut Context<NotesApp>) -> AnyElement {
+    let w = 258.0;
+    let arrow = (pop.click_x - pop.x - 11.0).clamp(14.0, w - 36.0);
+    let top_btn = |cx: &mut Context<NotesApp>, id: &'static str, action: &'static str, icon: &'static str, label: &'static str| -> AnyElement {
+        div()
+            .id(id)
+            .flex_1()
+            .h(px(48.))
+            .rounded(px(12.))
+            .bg(c(0xE9E9EB))
+            .hover(|s| s.bg(c(0xDFDFE2)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(7.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.ai_quick_action(action, window, cx)))
+            .child(icon_svg_t(icon, 18., 18., c(0x1D1D1D)))
+            .child(div().ui(14.0, 500.0).line_height(px(18.0)).text_color(c(0x1D1D1D)).child(label))
+            .into_any_element()
+    };
+    let row = |cx: &mut Context<NotesApp>, id: &'static str, action: &'static str, icon: &'static str, label: &'static str| -> AnyElement {
+        div()
+            .id(id)
+            .h(px(30.))
+            .mx(px(6.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .pl(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ca(0x000000, 0.055)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.ai_quick_action(action, window, cx)))
+            .child(icon_svg_t(icon, 17., 17., c(0x1D1D1D)))
+            .child(div().ui(14.0, 400.0).line_height(px(17.0)).text_color(c(0x1D1D1D)).child(label))
+            .into_any_element()
+    };
+    let card = pop_card("pop-ai", pop, w, 0xFBFBF9, arrow)
+        .pt(px(8.))
+        .pb(px(7.))
+        .child(
+            div()
+                .px(px(8.))
+                .flex()
+                .gap(px(6.))
+                .child(top_btn(cx, "ai-act-proof", "proof", icons::AI_PROOF, "校对"))
+                .child(top_btn(cx, "ai-act-rewrite", "rewrite", icons::AI_REWRITE, "改写")),
+        )
+        .child(div().h(px(1.)).mx(px(12.)).my(px(6.)).bg(c(0xE3E3E5)))
+        .child(row(cx, "ai-act-friendly", "friendly", icons::AI_SMILE, "友好"))
+        .child(row(cx, "ai-act-formal", "formal", icons::AI_BRIEFCASE, "正式"))
+        .child(row(cx, "ai-act-concise", "concise", icons::AI_EQUALS, "简洁"))
+        .child(pop_divider())
+        .child(row(cx, "ai-act-summary", "summary", icons::AI_SUMMARY, "摘要"))
+        .child(row(cx, "ai-act-points", "points", icons::AI_POINTS, "要点"))
+        .child(row(cx, "ai-act-list", "list", icons::AI_ROWS, "列表"))
+        .child(row(cx, "ai-act-table", "table", icons::TABLE, "表格"))
+        .child(pop_divider())
+        .child(row(cx, "ai-act-create", "create", icons::AI_PEN, "创作…"));
+    card.into_any_element()
 }

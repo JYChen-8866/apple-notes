@@ -39,6 +39,9 @@ pub const BUILTIN_DIRS: [&str; 3] = ["快速备忘录", "iCloud/备忘录", "QQ/
 pub const CONF: &str = ".conf";
 pub const ASSETS: &str = "assets";
 /// App-level files / directories directly under the root.
+/// App-level settings directory: `<root>/.conf/` (hidden). Holds `settings.json`, `layout.json`,
+/// `libraries.json`; `ai.json` (the AI assistant config) lives here too.
+pub fn app_conf_dir(root: &Path) -> PathBuf { root.join(CONF) }
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const LAYOUT_FILE: &str = "layout.json";
 pub const LIBRARIES_FILE: &str = "libraries.json";
@@ -130,9 +133,11 @@ impl Store {
     pub fn open() -> Self {
         let store = Store { root: Self::locate() };
         store.migrate_legacy();
+        store.migrate_app_conf();
+        let _ = fs::create_dir_all(store.root.join(CONF));
         let _ = fs::create_dir_all(store.root.join(TRASH_DIR));
         let _ = fs::create_dir_all(store.root.join(QUICK_DIR));
-        if !store.root.join(LIBRARIES_FILE).exists() {
+        if !store.app_file(LIBRARIES_FILE).exists() {
             store.save_libraries(&store.load_libraries());
         }
         for lib in store.load_libraries() {
@@ -159,6 +164,30 @@ impl Store {
         let _ = fs::create_dir_all(lib.join("备忘录"));
         let _ = fs::create_dir_all(lib.join(CONF).join("editor"));
         let _ = fs::create_dir_all(lib.join(ASSETS));
+    }
+
+    /// Path of an app-level config file inside the hidden `<root>/.conf/` directory.
+    pub fn app_file(&self, name: &str) -> PathBuf { self.root.join(CONF).join(name) }
+
+    /// Move app-level JSON files from the root into the hidden `<root>/.conf/` directory
+    /// (`settings.json`, `layout.json`, `libraries.json`, `ai.json`). Idempotent.
+    fn migrate_app_conf(&self) {
+        let conf = self.root.join(CONF);
+        let _ = fs::create_dir_all(&conf);
+        for name in [SETTINGS_FILE, LAYOUT_FILE, LIBRARIES_FILE, "ai.json"] {
+            let src = self.root.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = conf.join(name);
+            if dst.exists() {
+                // `.conf/` already has the real file: drop the stale root copy.
+                let _ = fs::remove_file(&src);
+            } else if fs::rename(&src, &dst).is_err() {
+                let _ = fs::copy(&src, &dst);
+                let _ = fs::remove_file(&src);
+            }
+        }
     }
 
     /// Earlier builds kept everything in `<root>/.apple-notes/` with iCloud's notes directly
@@ -192,9 +221,10 @@ impl Store {
                         }
                     }
                 }
-                if !self.root.join(LIBRARIES_FILE).exists() {
+                let _ = fs::create_dir_all(self.root.join(CONF));
+                if !self.app_file(LIBRARIES_FILE).exists() {
                     if let Ok(t) = serde_json::to_string_pretty(&v) {
-                        let _ = atomic_write(&self.root.join(LIBRARIES_FILE), &t);
+                        let _ = atomic_write(&self.app_file(LIBRARIES_FILE), &t);
                     }
                 }
             }
@@ -590,7 +620,7 @@ impl Store {
     /// The 文档库 sections (app-level `libraries.json`): iCloud and QQ by default. Each is a
     /// directory under the app root with its own folders, `.conf/` and `assets/`.
     pub fn load_libraries(&self) -> Vec<Library> {
-        let path = self.root.join(LIBRARIES_FILE);
+        let path = self.app_file(LIBRARIES_FILE);
         let mut def = |id: &str, name: &str, dir: &str, builtin: bool| Library { id: id.into(), name: name.into(), dir: dir.into(), builtin, hidden: false };
         if let Ok(text) = fs::read_to_string(&path) {
             #[derive(serde::Deserialize)]
@@ -615,19 +645,21 @@ impl Store {
     pub fn save_libraries(&self, list: &[Library]) {
         #[derive(serde::Serialize)]
         struct File<'a> { libraries: &'a [Library] }
+        let _ = fs::create_dir_all(self.root.join(CONF));
         if let Ok(text) = serde_json::to_string_pretty(&File { libraries: list }) {
-            let _ = atomic_write(&self.root.join(LIBRARIES_FILE), &text);
+            let _ = atomic_write(&self.app_file(LIBRARIES_FILE), &text);
         }
     }
 
-    /// The note list's dragged width (`layout.json` at the app root).
+    /// The note list's dragged width (`.conf/layout.json` at the app root).
     pub fn load_ui_layout(&self) -> UiLayout {
-        let path = self.root.join(LAYOUT_FILE);
+        let path = self.app_file(LAYOUT_FILE);
         fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn save_ui_layout(&self, layout: &UiLayout) {
-        let path = self.root.join(LAYOUT_FILE);
+        let _ = fs::create_dir_all(self.root.join(CONF));
+        let path = self.app_file(LAYOUT_FILE);
         if let Ok(text) = serde_json::to_string_pretty(layout) {
             let _ = atomic_write(&path, &text);
         }

@@ -54,3 +54,15 @@ pub const SET_BACK: &str = include_str!("../crates/leaf-ui/assets/icons/arrow-le
 pub const SET_GEAR: &str = include_str!("../crates/leaf-ui/assets/icons/settings-gear.svg");
 pub const TRASH: &str = include_str!("../crates/leaf-ui/assets/icons/bin.svg");
 
+
+
+/// AI 快捷菜单 glyphs (Nucleo / lucide style, tinted by icon_svg_t).
+pub const AI_PROOF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/><path d="m8.4 11.1 1.9 1.9 3.6-3.8"/></svg>"##;
+pub const AI_REWRITE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 4v5h-5"/></svg>"##;
+pub const AI_SMILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 14.2c1 1.4 2.3 2.1 4 2.1s3-.7 4-2.1"/><path d="M9 9.6h.01"/><path d="M15 9.6h.01"/></svg>"##;
+pub const AI_BRIEFCASE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7.5" width="18" height="12.5" rx="2.4"/><path d="M8.5 7.5V6.2c0-1 .8-1.7 1.7-1.7h3.6c1 0 1.7.8 1.7 1.7v1.3"/><path d="M3 12.6h18"/></svg>"##;
+pub const AI_EQUALS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M5 9.2h14"/><path d="M5 14.8h9.5"/></svg>"##;
+pub const AI_SUMMARY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h10"/></svg>"##;
+pub const AI_POINTS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M9 7h11"/><path d="M9 12h11"/><path d="M9 17h11"/><circle cx="4.6" cy="7" r="1.1" fill="#000" stroke="none"/><circle cx="4.6" cy="12" r="1.1" fill="#000" stroke="none"/><circle cx="4.6" cy="17" r="1.1" fill="#000" stroke="none"/></svg>"##;
+pub const AI_ROWS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17"/><path d="M3.5 14.5h17"/></svg>"##;
+pub const AI_PEN: &str = include_str!("../crates/leaf-ui/assets/icons/pen-line.svg");

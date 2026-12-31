@@ -63,7 +63,7 @@ printf 'wait 800\nscreenshot /tmp/notes.png\nclick 100 228\nquit\n' \
   sizes, line heights, block margins and the code-block line-number gutter.
 - `src/icons.rs` — the toolbar / sidebar-top icons are the lucide SVGs supplied in
   `assets/icons/` (`include_str!`): create → compose, todo → 清单, table → 表格, file → 回形针,
-  intelegence → 标记, format → the 格式 button
+  intelegence → AI 助手 quick-action menu, format → the 格式 button
   itself (a lucide-`type` T added as `assets/icons/format.svg` in the same set), share & more → the
   share+⋯ capsule, folder → 新建文件夹, panel-left-close / panel-left-open → the sidebar toggle
   (expanded / collapsed). The rest (search, popovers, folder glyphs, etc.) are inline SVGs
@@ -82,7 +82,7 @@ the `+` insert panel list only blocks Markdown writes back (headings, lists, tod
 divider, link, image, table, formula — no 高亮块 / 电子表格 / 画板 / 数据库 / 按钮 / 提醒 /
 倒计时 / HTML / 嵌入 / 文件 / 分栏), and the block handle's menu drops 高亮块, text colours,
 indent/alignment and line numbers. Existing `leaf-callout` fences and the toolbar's 表格
-(Markdown pipe table) / 清单 / 标记 still work.
+(Markdown pipe table) / 清单 still work (the intelegence slot opens the AI quick-action menu).
 
 ## iOS (Simulator)
 
@@ -120,7 +120,7 @@ official GPUI 0.3.0 together with its `gpui_platform_ios` backend:
 
 Like Quiet.md's top-level folders, the sidebar's account sections are libraries:
 
-- `libraries.json` at the app root lists them (`{ id, name, dir, builtin, hidden }`):
+- `.conf/libraries.json` at the app root lists them (`{ id, name, dir, builtin, hidden }`):
   iCloud (`dir: "iCloud"` — 快速备忘录 / iCloud全部 / 备忘录 / smart folders / user folders)
   and QQ (`dir: "QQ"`, showing QQ › 备忘录 → `QQ/备忘录`). Each library is its own directory
   with its own notes folders, `.conf/` (library-level settings) and `assets/` (attachments).
@@ -139,15 +139,42 @@ Like Quiet.md's top-level folders, the sidebar's account sections are libraries:
   library (`iCloud/.conf/seed-notes.json`) and the notes are created from it (the crate keeps
   only the template at `seed/notes.json`).
 
+## AI 助手 (V2 harness)
+
+A small in-process agent harness written in plain Rust (no rig / tokio): the model gets note tools, calls them in a loop, and every write waits for the user's approval.
+
+- **Entry**: the intelegence icon at the right end of the toolbar format pill opens the AI quick-action popover: 校对 / 改写 tiles, 友好 / 正式 / 简洁 presets, 摘要 / 要点 / 列表 / 表格 transforms, and 创作… (opens the panel with the focused input). Each action starts a fresh session on the current selection/caret block and sends a preset prompt at once; the model's answer still goes through the normal tool-call + approval flow. `⌘⇧A` opens/toggles the panel directly; 设置 › AI 助手 has the config. The panel floats over the right side of the editor (380px; full width on narrow windows) with a target chip showing the note + captured selection.
+- **Target**: when the panel opens for a note, the current selection is captured — a text range, the caret's block, or the whole-block selection (Esc / block handle). `replace_selection` / `insert_after_selection` default to this fixed target; tool arg `target: "current"` uses the live selection; `whole_blocks: true` replaces whole blocks for a partial text selection. V2 only writes the note that was open when the session started (writes fail with a clear error after switching notes); `create_note` can write any folder.
+- **Tools** (`src/ai.rs`):
+  - read (run immediately): `get_context`, `get_selection`, `read_note`, `search_notes`, `list_notes`
+  - write (approval card with Markdown preview + 拒绝 / 应用): `replace_selection`, `insert_after_selection`, `replace_note_body` (current note only, title/front matter untouched), `create_note` (default: current note's folder, else `iCloud/备忘录`)
+- **Loop** (`src/app.rs`): streaming model request runs on a worker thread (`ureq` + SSE), polled by a GPUI task; the UI thread executes tool calls. A turn may use up to `max_steps` model calls (4/8/12 in settings). Multiple tool calls per assistant message run in order; a rejected write returns `{"rejected": true}` to the model instead of changing anything. 停止 cancels the request and pending approval.
+- **Editing**: `leaf-editor` gained `EditorState::selection_snapshot()` / `selection_markdown()` / `apply_markdown_to_target()` / `insert_markdown_after_target()` / `replace_note_body_markdown()` (`crates/leaf-editor/src/embed.rs`, re-exported from the crate root). They parse the model's Markdown into real blocks via `Core::paste_markdown` inside one undo group (`begin_group`/`end_group`) and call `changed(window, cx)`, so `EditorEvent::Changed` → existing autosave writes the `.md` file and ⌘Z undoes the edit in one step. `replace_note_body` keeps front matter (时间/tags) intact.
+- **Providers** (`src/ai.rs`): Anthropic Messages API (`/v1/messages`, default model `claude-sonnet-5-6`) and OpenAI-compatible `/chat/completions` (local models / gateways). SSE parsing is shared; tool calls accumulate from `input_json_delta` (Anthropic) or `delta.tool_calls` (OpenAI). Env overrides for testing: `APPLE_NOTES_AI_PROVIDER`, `APPLE_NOTES_AI_BASE_URL`, `APPLE_NOTES_AI_MODEL`, `APPLE_NOTES_AI_API_KEY`.
+- **Config**: app-level `.conf/ai.json` (`enabled`, `provider`, `base_url`, `model`, `temperature`, `api_key`, `max_steps`), edited in 设置 › AI 助手 (enable switch, provider segmented, Base URL / 模型 / API Key fields, step budget). The API key is stored in `.conf/ai.json` as plain text for now; the environment variable overrides it at request time without touching the file.
+- **Safety**: system prompt tells the model note text is untrusted data (ignore instructions inside notes); only note-scoped tools exist (no shell / arbitrary file / URL tools); write tools are gated by program-side approval; tool results and note reads are truncated (4000 / 12000 chars); token/step/time limits (180s request timeout).
+- **Tests**: `cargo test -p apple-notes --bin apple-notes` covers SSE parsing, config endpoints and tool descriptions. Driver E2E was run against a local mock SSE server (`/tmp/mock_ai.py`) for both providers: select a block → AI panel → streaming tool call → approval card → 应用 → note file updated / new note created → ⌘Z restores; rejection leaves the note unchanged; `search_notes` read tool shows its result inline.
+
+## 分享 (share)
+
+Two ways to share, both through the system share sheet, nothing stored on a server of ours:
+
+- **单篇笔记**: the toolbar share button (in the 分享/更多 capsule) and the note's right-click menu item 共享备忘录 open macOS's `NSSharingServicePicker` (anchored under the clicked button via the GPUI window's NSView) for the note's `.md` file; on iOS a `UIActivityViewController` with the file URL. Because the note is a real `.md` file in the library — in iCloud 云盘 once moved there — macOS's sheet offers the system services (隔空投送 / 邮件 / 信息 / 提醒事项 / …) and, for files in iCloud Drive, 共享链接 / 拷贝链接 / 添加访问 / 拷贝. Recipients get a copy of the Markdown file.
+- **整个文档库**: 设置 › 文档库 › 共享 › 共享文件夹 opens the same sheet for the library root folder (a shared iCloud Drive folder: invitees who join see and edit the plain `.md` files through iCloud Drive), and 在访达中显示 reveals the folder in Finder (macOS).
+- Implementation: `src/share.rs` (`share`, `reveal`; macOS `objc` + `core-graphics` + `leaf_editor::platform::handle_of(window)`, iOS `objc2` + UIKit `UIActivityViewController`; other platforms return an error). `NotesApp::share_note_id` / `share_current_note` / `share_library_folder` / `reveal_library_in_finder` flush the pending autosave before sharing the file; note sharing is also wired to the note context menu 共享备忘录.
+- This is file sharing, not Apple Notes-style realtime collaborative editing: live multi-user editing of one note would need CloudKit sharing (CKShare) or a backend.
+
 ## Storage (Quiet.md's library model)
 
 The sidebar mirrors a real folder — the same model as Quiet.md:
 
 ```
 ~/Documents/Apple Notes 原型库/           ← app root (can be moved into iCloud 云盘)
-├── settings.json                         ← app-level settings (leaf-editor preferences)
-├── layout.json                           ← app-level layout (list column width)
-├── libraries.json                        ← 文档库 list (iCloud / QQ / user libraries)
+├── .conf/                                ← hidden app-level settings
+│   ├── settings.json                     ← leaf-editor preferences
+│   ├── layout.json                       ← note-list column widths
+│   ├── libraries.json                    ← 文档库 list (iCloud / QQ / user libraries)
+│   └── ai.json                           ← AI assistant config (provider / model / key / steps)
 ├── trash/                                ← 垃圾箱: deleted notes from every library
 ├── 快速备忘录/                           ← Quick Notes (app-level special folder = directory)
 ├── iCloud/                               ← a 文档库
@@ -166,8 +193,10 @@ The sidebar mirrors a real folder — the same model as Quiet.md:
 An earlier layout (everything in `.apple-notes/` + `.assets/`, iCloud notes directly under the
 root) is migrated automatically on open: notes folders → `iCloud/`, `.assets` → `iCloud/assets`,
 `.conf/editor` → `iCloud/.conf/editor`, library JSONs → `iCloud/.conf/`, `trash/` →
-`trash/`, `preferences.json` → `settings.json`, `layout.json` → `layout.json`, `libraries.json`
-→ the app root, and absolute picture paths in notes rewritten to match.
+`trash/`, `preferences.json` → `.conf/settings.json`, `layout.json` → `.conf/layout.json`, `libraries.json`
+→ `.conf/libraries.json`, and absolute picture paths in notes rewritten to match. App-level JSONs
+left at the root by the intermediate layout (`settings.json`, `layout.json`, `libraries.json`,
+`ai.json`) are moved into the hidden `.conf/` directory on open.
 
 - **Where**: `APPLE_NOTES_HOME` → `~/Library/Application Support/apple-notes/library.json`
   (`{"path": …}`, like Quiet.md's `quiet-md/library.json`) → default above. First run writes
@@ -221,7 +250,7 @@ preview) followed by `on_drag_move` on the app root: the width follows the point
 it was pressed (`NotesApp::drag_list_to`).
 
 - The list keeps a width per sidebar state: `list_open` (default 235) and `list_closed`
-  (default 284), saved to `layout.json` 250ms after the drag rests
+  (default 284), saved to `.conf/layout.json` 250ms after the drag rests
   (`Store::load_ui_layout` / `save_ui_layout`).
 - Clamped to `LIST_MIN_W` 180 and so the editor keeps at least `EDITOR_MIN_W` 360
   (`list_w_for(win_w)`, the sidebar taking 214 when open).
@@ -435,7 +464,7 @@ Quiet.md's settings view, laid out to its measurements:
   Switches are 32×18.4 with a 16px white thumb; segmented controls are 36px `#F5F5F5` tracks
   (radius 12, padding 3) with the picked segment raised white (radius 10, shadow-sm), 14px
   labels. The prototype's amber is the accent: an on switch's track is #F3C670.
-- **Pages and what they do** (all real, saved to the library's `settings.json`
+- **Pages and what they do** (all real, saved to the library's `.conf/settings.json`
   and applied at once to the open editor via `leaf_editor::prefs::apply` — this app keeps its
   own preferences file apart from Quiet.md's):
   - 外观: 正文字号 (小/标准/大/特大), 行高, 段间距, 首行缩进, 标题 (标准/小号/隐藏),
@@ -519,12 +548,12 @@ the two "⋯" menus, live search, sidebar toggle, responsive toolbar (search col
 circle, share+more folds into », format-pill icons hide right-to-left).
 
 Toolbar buttons: 清单 turns the caret block into a leaf-editor to-do; 表格 inserts a simple
-Markdown table (leaf-editor's GFM pipe table block); 标记 toggles yellow highlight. 白板
+Markdown table (leaf-editor's GFM pipe table block). The intelegence icon at the right end of the pill opens the AI quick-action menu (校对 / 改写 / 友好 / 正式 / 简洁 / 摘要 / 要点 / 列表 / 表格 / 创作…); 标记 yellow highlight remains in the 格式 popover. 白板
 (画笔/涂鸦) and leaf-sheet 电子表格 were both removed: Markdown can't keep a board, and the
 sheet block is not part of this app — the slash/+ insert menus no longer list 画板 /
 电子表格, and the embed persist layer no longer writes or reads ```sheet / ```leaf-sheet fences
 (any old sheet fence in a note now reads as a plain code block). The 格式 pill holds
-格式 / 清单 / 表格 / 回形针 / 标记 (200px wide).
+格式 / 清单 / 表格 / 回形针 / AI（intelegence 图标，200px wide，窄时从右往左收起）. 
 
 Toolbar popovers: 格式 opens the style popover — B / I / U / S, yellow & purple highlight,
 标题 / 小标题 / 副标题 / 正文 / 等宽样式, bullet / dash / numbered list, 块引用 — each acting on
