@@ -863,6 +863,68 @@ impl EditorState {
         self.core.sel = if a == h { Selection { anchor, head } } else { Selection::caret(head) };
     }
 
+    /// The document's plain text (title followed by every text block, in document order),
+    /// concatenated without separators. Used together with `caret_plain_offset` to keep the
+    /// caret in place across a reload from disk.
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for u in self.core.units() {
+            if self.core.is_hidden(u.id) { continue }
+            if let Some(t) = self.core.text_of(u.id) {
+                out.push_str(&t.text);
+            }
+        }
+        out
+    }
+
+    /// The caret's byte offset in `plain_text()`. `None` for board/table files or when the
+    /// caret isn't on a text unit.
+    pub fn caret_plain_offset(&self) -> Option<usize> {
+        if self.board_file || self.table_file { return None }
+        let s = self.core.sel.head;
+        let mut sum = 0usize;
+        for u in self.core.units() {
+            if self.core.is_hidden(u.id) { continue }
+            let Some(t) = self.core.text_of(u.id) else {
+                if u.id == s.block {
+                    return None;
+                }
+                continue;
+            };
+            let len = t.text.len();
+            if u.id == s.block {
+                let mut off = s.offset.min(len);
+                while off > 0 && !t.text.is_char_boundary(off) { off -= 1 }
+                return Some(sum + off);
+            }
+            sum += len;
+        }
+        None
+    }
+
+    /// Put the caret at a byte offset of `plain_text()` (clamped to the end of the document).
+    pub fn put_caret_plain_offset(&mut self, offset: usize) {
+        if self.board_file || self.table_file { return }
+        let mut sum = 0usize;
+        let mut last_unit: Option<(BlockId, usize)> = None;
+        for u in self.core.units() {
+            if self.core.is_hidden(u.id) { continue }
+            let Some(t) = self.core.text_of(u.id) else { continue };
+            let len = t.text.len();
+            if offset <= sum + len {
+                let mut o = offset.saturating_sub(sum);
+                while o > 0 && !t.text.is_char_boundary(o) { o -= 1 }
+                self.core.sel = Selection::caret(Pos::new(u.id, o));
+                return;
+            }
+            last_unit = Some((u.id, len));
+            sum += len;
+        }
+        if let Some((id, len)) = last_unit {
+            self.core.sel = Selection::caret(Pos::new(id, len));
+        }
+    }
+
     pub fn restart_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_visible = true;
         // Screenshot comparisons need a steady caret.

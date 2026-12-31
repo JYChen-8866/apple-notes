@@ -78,15 +78,22 @@ fn lww(local: &[u8], remote: &[u8], conflicts: usize) -> MergeResult {
 
 /// Detect edits on *both* sides that touch a run of adjacent identical base tokens — with
 /// repeated lines diff3 cannot tell which copy changed (Joplin's `touchesDuplicateRun`).
-fn ambiguous_repeat(base: &[&str], local: &[&str], remote: &[&str]) -> bool {
+/// Only line-structured tokens (list items, code lines, table rows, front matter) are guarded:
+/// prose sentences (e.g. repeated "。" punctuation) are merged by the union rule instead, and
+/// guarding them would fall back to whole-file LWW and lose one side's typing.
+fn ambiguous_repeat(base: &[&str], local: &[&str], remote: &[&str], base_kinds: Option<&[TokKind]>) -> bool {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < base.len() {
+        let guarded = base_kinds.map_or(true, |ks| !matches!(
+            ks.get(i).copied().unwrap_or(TokKind::Other),
+            TokKind::Sentence | TokKind::Blank | TokKind::Other
+        ));
         let mut j = i + 1;
         while j < base.len() && base[j] == base[i] {
             j += 1;
         }
-        if j - i >= 2 && !base[i].trim().is_empty() {
+        if guarded && j - i >= 2 && !base[i].trim().is_empty() {
             runs.push((i, j));
         }
         i = j;
@@ -168,7 +175,7 @@ pub fn merge_note(base: Option<&[u8]>, local: &[u8], remote: &[u8]) -> MergeResu
     let base_kinds: Vec<TokKind> = bt.iter().map(|t| t.kind).collect();
 
     // 8: repeated-run ambiguity guard for prose (skip text merge, fall back to LWW).
-    if ambiguous_repeat(&base_toks, &local_toks, &remote_toks) {
+    if ambiguous_repeat(&base_toks, &local_toks, &remote_toks, Some(&base_kinds)) {
         return lww(local, remote, 1);
     }
 
@@ -262,21 +269,68 @@ mod tests {
     }
 
     #[test]
-    fn same_word_conflict_is_deterministic_with_loser_history() {
+    fn same_position_prose_edits_keep_both_and_converge() {
         let b = "甲乙丙。";
         let l = "甲X丙。";
         let r = "甲Y丙。";
         let a = mn(b, l, r);
         let c = mn(b, r, l);
         assert_eq!(a.text, c.text);
-        assert_eq!(a.conflicts, 1);
-        assert_eq!(a.losers.len(), 1);
-        // idempotent: feeding the merge result back keeps it stable
+        assert_eq!(a.conflicts, 0);
+        assert!(a.losers.is_empty());
         let m = String::from_utf8(a.text.clone()).unwrap();
+        assert!(m.contains('X') && m.contains('Y'), "got {m:?}");
+        // convergent: feeding the merge result back keeps it stable
         let idem1 = mn(b, l, &m);
         let idem2 = mn(b, r, &m);
         assert_eq!(idem1.text, a.text);
         assert_eq!(idem2.text, a.text);
+    }
+
+    #[test]
+    fn concurrent_typing_at_same_spot_keeps_both() {
+        // Device A types "111" and device B types "222" in the same note:
+        let a = mn("第一段。", "第一段。111", "第一段。222");
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        assert_eq!(a.conflicts, 0);
+        assert!(s.contains("111") && s.contains("222"), "got {s:?}");
+        assert!(s.starts_with("第一段。"));
+        // symmetric
+        let b = mn("第一段。", "第一段。222", "第一段。111");
+        assert_eq!(a.text, b.text);
+        // idempotent when feeding the merged result back with either side
+        let m = s.clone();
+        assert_eq!(mn("第一段。", "第一段。111", &m).text, a.text);
+        assert_eq!(mn("第一段。", "第一段。222", &m).text, a.text);
+
+        // Empty body, both type the first characters.
+        let a = mn("", "111", "222");
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        assert!(s.contains("111") && s.contains("222"), "got {s:?}");
+        assert_eq!(mn("", "111", &s).text, a.text);
+        assert_eq!(mn("", "222", &s).text, a.text);
+
+        // English words appended at the same point.
+        let a = mn("hello", "hello world", "hello there");
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        assert_eq!(s, "hello world there");
+        assert_eq!(mn("hello", "hello world", &s).text, a.text);
+        assert_eq!(mn("hello", "hello there", &s).text, a.text);
+    }
+
+    #[test]
+    fn frontmatter_conflict_still_uses_deterministic_lww_with_loser() {
+        let b = "---\n时间: 2026-01-01 10:00\n---\n\n正文。";
+        let l = "---\n时间: 2026-01-01 10:01\n---\n\n正文。";
+        let r = "---\n时间: 2026-01-01 10:02\n---\n\n正文。";
+        let a = mn(b, l, r);
+        let c = mn(b, r, l);
+        assert_eq!(a.text, c.text);
+        assert_eq!(a.conflicts, 1);
+        assert_eq!(a.losers.len(), 1);
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        let valid_time = s.contains("时间: 2026-01-01 10:01\n") || s.contains("时间: 2026-01-01 10:02\n");
+        assert!(valid_time, "front matter timestamp must stay valid: {s:?}");
     }
 
     #[test]
@@ -381,5 +435,59 @@ mod tests {
             // idempotent under re-diffing (found by this test), so the protocol uses a
             // commit-intent journal instead of re-merging its own committed output (spec §8.7).
         }
+    }
+
+    /// No-loss property for concurrent typing: both sides only insert text (the normal "two
+    /// people typing in one note" case). The merged result must keep every inserted marker,
+    /// be symmetric and deterministic. (Exact absorption under arbitrary Myers alignments is
+    /// covered by the protocol-level convergence tests in tests/sim_multi_device.rs.)
+    #[test]
+    fn property_concurrent_typing_keeps_all_markers() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let alpha = ["甲", "乙", "丙", "丁", "。"];
+        let mut checked = 0usize;
+        for case in 0..800 {
+            let n = rng.gen_range(1..=10);
+            let mut base = String::new();
+            while base.chars().count() < n {
+                let c = *alpha.choose(&mut rng).unwrap();
+                if !base.ends_with(c) {
+                    base.push_str(c);
+                }
+            }
+            let typer = |rng: &mut StdRng, s: &str, marker: &str| -> String {
+                let mut v = s.to_string();
+                for k in 0..rng.gen_range(1..=3) {
+                    let chars: Vec<(usize, char)> = v.char_indices().collect();
+                    let pos = rng.gen_range(0..=chars.len());
+                    let at = chars.get(pos).map(|(i, _)| *i).unwrap_or(v.len());
+                    // Do not insert right after a sentence terminator: that would start a new
+                    // sentence and is covered by the same rule, but keeping inside one
+                    // sentence makes the marker-presence assertion meaningful.
+                    v.insert_str(at, &format!("{marker}{k}"));
+                }
+                v
+            };
+            let l = typer(&mut rng, &base, "A");
+            let r = typer(&mut rng, &base, "B");
+            let m = mn(&base, &l, &r);
+            let m2 = mn(&base, &r, &l);
+            assert_eq!(m.text, m2.text, "symmetry case={case} base={base:?} l={l:?} r={r:?}");
+            let ms = String::from_utf8(m.text.clone()).unwrap();
+            for marker in ["A0", "A1", "A2"] {
+                if l.contains(marker) {
+                    assert!(ms.contains(marker), "lost local {marker}: case={case} base={base:?} l={l:?} r={r:?} m={ms:?}");
+                }
+            }
+            for marker in ["B0", "B1", "B2"] {
+                if r.contains(marker) {
+                    assert!(ms.contains(marker), "lost remote {marker}: case={case} base={base:?} l={l:?} r={r:?} m={ms:?}");
+                }
+            }
+            // Determinism.
+            assert_eq!(mn(&base, &l, &r).text, m.text, "determinism case={case}");
+            checked += 1;
+        }
+        assert_eq!(checked, 800);
     }
 }

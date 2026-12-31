@@ -106,8 +106,8 @@ chrono = { workspace = true }
 | I1 | **文档库内只出现原本就有的文件**：同步不在库目录里写任何 sidecar/状态文件。状态全在 `<app_root>/.conf/sync/<library.id>/`。 |
 | I2 | **blob 不可变**：`blobs/<2hex>/<sha256(ciphertext)>` 内容寻址，写后永不改；覆盖写入同内容无害。 |
 | I3 | **manifest 是唯一可变对象、唯一提交点**：`PUT manifest.bin` 必须带 `If-Match`（或首次 `If-None-Match:*`）；412 表示别的设备已提交，必须重新合并而不是覆盖。 |
-| I4 | **合并函数确定、对称**：任何设备给定同一 (base, local, remote) 计算出同一结果，裁决只依赖内容哈希，不依赖时钟、设备 ID、随机数。**不要求幂等**：2026-12-31 的 property test 证明文本合并经 re-diff 对齐后 `merge(b,l,merge(b,l,r))` 未必等于 `merge(b,l,r)`（LWW 路径幂等）。协议因此**不把自己提交的合并结果再次喂回 merge**——靠 §8.7 的 commit-intent 保证设备的 base 永不落后于自己提交过的 manifest。 |
-| I5 | **永不询问用户**：任何冲突都由 I4 的确定性规则或"保留修改版"规则自动解决；被放弃的版本写入 history（§8.5）。 |
+| I4 | **合并函数确定、对称**：任何设备给定同一 (base, local, remote) 计算出同一结果，裁决只依赖内容哈希，不依赖时钟、设备 ID、随机数。散文的并发输入两边都保留（§7.4 并集规则，按内容哈希定序）；只有结构化内容（front matter / 代码 / 表格）冲突才二选一。**不要求幂等**：文本合并经 re-diff 对齐后 `merge(b,l,merge(b,l,r))` 未必等于 `merge(b,l,r)`（Myers 在重复 token 上的对齐歧义 + 并集保留；LWW/快速路径幂等）。协议因此**不把自己提交的合并结果再次喂回 merge**——靠 §8.7 的 commit-intent 保证设备的 base 永不落后于自己提交过的 manifest。 |
+| I5 | **永不询问用户，且散文输入不丢**：散文里同位置的并发输入（A 打 "111"、B 打 "222"）两边都保留在正文中（按内容哈希定序）；结构性内容/兜底的二选一由 I4 的确定性规则自动解决，被放弃的版本写入 history（§8.5）。 |
 | I6 | **先提交 manifest，再改本地盘**：manifest 提交成功之前，本地文件与 state 一律不动；提交前先落 `commit-intent.json`（§8.7），崩溃后由 intent 完成收尾，而不是重算 merge。 |
 | I7 | **本地写入原子**：所有落盘用临时文件 + rename；应用前校验快照哈希，发现用户在同步期间又改了文件则放弃本轮、立刻重跑。 |
 | I8 | **热路径不依赖 LIST**：正常同步只有 GET manifest（条件）/ GET blob / PUT blob / PUT manifest。 |
@@ -604,7 +604,7 @@ pub fn tokenize(text: &str) -> Vec<Tok<'_>>;
 ```
 
 - 拼接不变量按 `text` 字段验证：`toks.iter().map(|t| t.text).collect::<String>() == input`。
-- `kind` 只给合并阶段做策略判断用（§7.4 的句内细化只作用于 `Sentence`；diff 只比较 `text`）。
+- `kind` 给合并阶段做策略判断用（§7.4）：`Sentence / ListItem / Blank / Other` 视为**散文**（并发编辑并集保留）；`FmKey / CodeLine / TableRow` 为**结构化**内容（同位置冲突仍走确定性 LWW + 历史）。diff 只比较 `text`。
 
 步骤：
 1. **frontmatter**：若 `text` 以 `---\n` 开头且找到下一行恰为 `---`（或 `...`）的结束行（含其换行），则前半为 fm（含两个分隔行），后半为 body。
@@ -626,7 +626,7 @@ pub fn tokenize(text: &str) -> Vec<Tok<'_>>;
 pub struct Edit { pub start: usize, pub end: usize, pub replacement: Vec<String> } // base token 区间 [start,end) 被替换
 pub fn diff_edits(base: &[&str], side: &[&str]) -> Vec<Edit>;
 pub fn merge_tokens(base: &[&str], local: &[&str], remote: &[&str],
-                    base_kinds: Option<&[TokKind]>) -> MergeTokens;   // base_kinds 用于句内细化判定
+                    base_kinds: Option<&[TokKind]>) -> MergeTokens;   // base_kinds 用于句内细化 + 散文并集/结构 LWW 判定
 // MergeTokens { tokens: Vec<String>, conflicts: usize, lost_local: bool, lost_remote: bool }
 pub fn merge_note(...) // 对 [fm tokens][body tokens] 分两段各跑 merge_tokens，再拼接
 ```
@@ -653,8 +653,9 @@ pub fn merge_note(...) // 对 [fm tokens][body tokens] 分两段各跑 merge_tok
        if 仅一侧: out += 该侧 replacement; 消费该侧这些 edit
        if 两侧都有:
            if Lins == Rins: out += Lins; 消费两侧这些 edit          // 相同插入只输出一次
-           else: 零宽冲突 hunk（[p,p)）：proposals = (Lins, Rins)，走第 5 条的裁决，
-                 out += winner; conflicts += 1; 记 lost_*; 消费两侧这些 edit
+           else: 零宽冲突（base 区间为空）：proposals = (Lins, Rins)，走第 5 条的 `resolve_hunk("", Lins, Rins, allow_union)`：
+                 allow_union = 该插入点不在结构化 token 连续段（FmKey/CodeLine/TableRow）内部；散文两边都保留，
+                 结构化走 sha LWW（conflicts += 1; 记 lost_*）；消费两侧这些 edit
        // i 不变（零宽）
        ── B. 非空阶段（start == p && end > p 的 edit）──
        取两侧在 p 处的非空 edit（各取首个）。若无 → continue 下一轮 while
@@ -671,23 +672,34 @@ pub fn merge_note(...) // 对 [fm tokens][body tokens] 分两段各跑 merge_tok
    - 位于 `hs` 的零宽 edit 已在 A 阶段处理完毕、不在此并入；位于 `he` 边界的零宽 edit 不并入（留给下一轮 A 阶段）。
    - `proposal_local` = 把 base[hs..he] 应用所有属于本 hunk 的 `le` edits（hunk 内未被 local 编辑的 base token 保留原文）；`proposal_remote` 同理用 `re`。
    - **裁决**（两步）：
-     1) **句内细化**（有界）：若 hunk 为单 token 普通段落句（base 区间 `[hs,he)` 恰为一个 `Sentence` base token，且本 hunk 不是零宽），则把 `base[hs..he]`、`proposal_local`、`proposal_remote` 按词边界重新 tokenize（`tokenize_words`）并再调一次 `merge_tokens`（递归深度上限 1）：**token 边界必须是内容类别边界，不能是位置分组**——空白 run / 拉丁字母数字 run / 标点单字符 / **CJK 单字**，保证「token 拼接后再 tokenize」的边界稳定（否则子合并结果二次分词边界漂移，幂等性不成立）；仍保证拼接相等。子合并无冲突 → 直接用子合并结果；仍有冲突 hunk → 子 hunk 走 sha 裁决（不再细化）。
-     2) **sha 裁决**：`winner = if sha256_hex(proposal_local) >= sha256_hex(proposal_remote) { local } else { remote }`（相等意味着提案相同，取谁都一样）。
-   - `out += winner proposal`；`conflicts += 1`；local 赢则 `lost_remote=true`，remote 赢则 `lost_local=true`。
+     - `hunk_union`：`base[hs..he)` 的 base token 全是散文 kind（`Sentence / ListItem / Blank / Other`；空区间视为散文）→ true；含 `FmKey / CodeLine / TableRow` → false（结构 LWW）。
+     1) **句内细化**（有界）：若 `hs < he` 且深度 0（所有冲突 hunk 都细化，不限于单句），把 `base[hs..he]`、`proposal_local`、`proposal_remote` 按词边界重新 tokenize（`tokenize_words`）并再调一次深度 1 的合并：**token 边界必须是内容类别边界，不能是位置分组**——空白 run / 拉丁字母数字 run / 标点单字符 / **CJK 单字**；继承 `hunk_union`（深度 1 不再做二次细化/分词，直接 `resolve_hunk`）。
+     2) **`resolve_hunk(base_text, l, r, allow_union)`**（深度 ≥ 1 的 hunk 与零宽冲突直接用）：
+        - `allow_union == false`（结构内容）：`winner = if sha256_hex(l) >= sha256_hex(r) { l } else { r }`；`conflicts += 1`；local 赢则 `lost_remote=true`，remote 赢则 `lost_local=true`。
+        - `allow_union == true`（散文，**绝不丢输入**）：先以字符为单位去掉 `base_text / l / r` 三者公共的前缀与后缀，得 `bm, lm, rm`：
+          - `lm == rm` → 该值；
+          - `lm` 为空 → 取 `rm`（删除让位于修改）；`rm` 为空 → 取 `lm`；
+          - `lm == bm`（本侧没改中间）→ 取 `rm`；`rm == bm` → 取 `lm`；
+          - 包含关系：若一方是另一方的前/后缀扩展，多出的部分若恰是 `bm` 的前/后缀（即该侧保留了另一侧改掉的 base 片段）→ 取**不带 extra** 的一侧；否则（多出的是另一侧已合并进来的新输入）→ 取**较长**的一侧；
+          - 否则两边都保留：`if sha256_hex(lm) <= sha256_hex(rm) { lm + rm } else { rm + lm }`。
+          以上均 `conflicts += 0`、不记 lost（两边输入都在正文里，不进 history）。
+   - `out += 结果`；结构 LWW 才 `conflicts += 1` 并记 `lost_*`。
    - **消费**：属于本 hunk 的所有 edit（`start < he` 的，以及被并入的零宽 edit）**全部消费**并推进 `li`/`ri`；`i = he`（零宽 hunk 时 `he == hs == p`，`i` 不变，但游标已前进，循环继续处理 p 处后续 edit）。
 6. 循环结束（无未消费 edit）→ 输出 `base[i..]`；返回拼接 + conflicts + lost_local/lost_remote 标记（`merge_note` 据此填 `losers`：`lost_local && local != out` 收 local，`lost_remote && remote != out` 收 remote，顺序 [local, remote]，去重）。
 
 **性质（property test 必测）**：
-- 对称：`merge(b,l,r) == merge(b,r,l)`（对任何输入；注意裁决用 sha256 比较与参数顺序无关）。
+- 对称：`merge(b,l,r) == merge(b,r,l)`（对任何输入；裁决用 sha256 比较与参数顺序无关，并集拼接顺序只由 `sha256(lm)` vs `sha256(rm)` 决定）。
 - 确定性：同输入重复调用结果相同；对称性见上。
-- **不保证幂等**（已实测反例）：base `a c a`，local `a d a`，remote `b d b` 合并得 `b d b`；把结果当 remote 再合并时 re-diff 把 `bdb` 视为整块替换，词级细化仍冲突 → sha 可能选回 `ada`。因此 `merge(b, l, merge(b, l, r)) == merge(b, l, r)` **不是**本实现的不变量；LWW/快速路径幂等，文本合并路径只保证确定 + 对称。协议收敛依赖 §8.7（不重喂自己的提交结果）。
+- **散文并发输入不丢**：两侧在同一位置并发插入（如 base `第一段。`，local `第一段。111`，remote `第一段。222`；空正文 `111` vs `222`；英文 `hello world` vs `hello there`）→ 结果同时包含两边输入（`111`/`222` 等），`conflicts == 0`、无 losers；重复喂回其中任一侧保持稳定（`merge(base, 侧, m) == m`，由包含关系规则保证）。
+- **结构性内容仍 LWW + history**：front matter 时间/tags、代码行、表格行的同位置冲突 → `conflicts == 1`、败者进 history；且 front matter 时间戳不会被拼成非法值。
+- **不保证严格幂等/吸收**：Myers 在连续重复 token（如 `。。。`、重复短句）上可能有多种等价对齐，re-diff 合并结果后并集保留可能多保留一小段 base 文本；`merge(b,l,merge(b,l,r)) == merge(b,l,r)` 不是对所有输入成立的不变量。协议收敛依赖 §8.7（不重喂自己的提交结果）+ 各设备提交后 state.base 前移；`tests/sim_multi_device.rs` 的 3 设备并发打字压力测试验证实际收敛且不丢任何输入。
 - 非重叠保真：任取只被一侧修改的 base token，在输出中原样保留（单边 hunk 直接应用）。
 - 无 base 二路 / 二进制路径满足对称、确定、幂等（LWW）。
-- 实现备注（已落地）：所有 `hs < he` 的冲突 hunk（不限于单句）都做深度 1 的词级细化（`tokenize_words`：空白 run / 拉丁字母数字 run / 标点单字符 / CJK 单字）；零宽插入落在另一侧非空编辑的 s/e 边界时并入该 hunk 作为冲突（独立合并会在重合并时重复文本）。
+- 实现备注（已落地）：所有 `hs < he` 的冲突 hunk（不限于单句）都做深度 1 的词级细化（`tokenize_words`：空白 run / 拉丁字母数字 run / 标点单字符 / CJK 单字）；零宽插入落在另一侧非空编辑的 s/e 边界时并入该 hunk（独立合并会在重合并时重复文本）。
 
 **合并预算与重复行歧义保护（借鉴 Joplin 的 boundedDiff3，§7.4 之外的兜底）**
 - 预算：若任一侧 token 数 > 20,000，或单次合并的编辑长度 > 5,000 token，或 `merge_tokens` 耗时 > 1,000ms（与 Joplin `maxEditLength=5000` / `timeout=1000ms` 同量级）→ 放弃文本合并，退化为**整文件确定性 LWW**（`sha256_hex(local) >= sha256_hex(remote)` 取大者，conflicts=1，losers=[败者]），并写日志 `merge-budget-exceeded`。不弹窗、不阻塞 worker。
-- 重复行歧义（Joplin `touchesDuplicateRun` 的思想）：若 base 中存在重复的 token 连续段（同一 token 出现 ≥2 次且紧接着/相邻）且两侧都改在该段内，diff 可能无法判断改的是哪一份；此时**跳过句内细化与 hunk 合并**，整文件走确定性 LWW + losers 进 history，日志 `merge-ambiguous-repeat`。（Joplin 对词级合并最终选择放弃——他们发现静默重复文本；我们的确定性裁决不会重复文本，但同样需要这个歧义兜底。）
+- 重复行歧义（Joplin `touchesDuplicateRun` 的思想）：若 base 中存在重复的**行级结构** token 连续段（`ListItem / CodeLine / TableRow / FmKey`，同一 token 相邻 ≥2 次且非空）且两侧都改在该段内，diff 可能无法判断改的是哪一份；此时整文件走确定性 LWW + losers 进 history，日志 `merge-ambiguous-repeat`。**散文 token（`Sentence`）不设此兜底**：重复标点（`。。。`）或重复短句很常见，整文件 LWW 会丢掉另一侧刚打的字；散文靠 §7.4 并集规则保输入。
 
 ### 7.5 无 base 回退 & 非文本
 
@@ -1179,6 +1191,13 @@ fn apply_remote_ops(&mut self, library_id: &str, data: ApplyRequestData,
 - 校验失败（ok=false）时主线程删除 prepare、manifest.pending.json、state.pending.json 与 staging/<seq>/（未动库目录、未生效任何 pending）；保留 journal 的只可能是「已提升后事务中途失败」的情况（交给 Recovery）。
 - `ack.set(false)` 后 worker 不写 state（manifest 已提交无害）；若尚未提升 journal，prepare 被删、磁盘未动；若事务中途失败留下了 journal，则下轮先走 RecoveryRequest 收尾再重算，幂等收敛。
 - 并发限制：worker 等 ack 只阻塞自己；UI 线程上的其它操作在消息循环里排队，不会与 apply 并发写盘。
+
+**实现状态（v0.3.x 实际代码，与上面完整 ApplyRequest 设计的差异）**：
+- worker 线程自己执行 `sync_round`（含磁盘 reconcile/apply，见 §8.6 journal）；UI 侧靠 `SyncController.busy` 门闩在同步期间让 `flush_save`/`poll_disk` 暂缓写盘，并把脏 buffer 作为 `overrides` 随 `Wake` 交给 worker。
+- `RoundStats` 记录 `applied_ops` / `applied_paths`（本轮真正写到磁盘的笔记路径，含 rename 的 from+to；journal 恢复的路径也计入）。worker 只在 `applied_ops > 0 || registry_changed` 时发 `SyncEvent::Reload{overrides_used, focus_before, written_paths, ack}` —— **只上传自己刚打的字（`applied_ops == 0`）绝不触发 Reload**，否则重建编辑器会打断输入/丢焦点/打断输入法组合（v0.3.0 的「打字时焦点突然消失」根因）。
+- UI `apply_sync_reload`：对本轮被 worker 写过的脏笔记做 `merge_note(base=overrides_used[id] 或 focus_before, current, 盘上合并结果)` rebase；对**没被 worker 写过**的脏笔记保留内存 buffer，写回磁盘后再 reload（不丢同步期间新输入、也不触发多余重传）。
+- `reload_from_disk`：若当前打开的笔记在磁盘上的内容与编辑器已显示内容逐字节相同（`compose_file(yaml, body)` 比较），**保留现有编辑器 entity**（不重建 → 不丢焦点、不打断输入法组合）；必须重建时先记下 `window.focused(cx)` 是否指向编辑器，重建后 `window.focus(&新 focus, cx)` 恢复焦点。
+- 合并语义：§7.4 的散文并集规则（两设备同位置并发输入两边都保留；front matter/代码/表格仍 LWW+history）。
 
 ### 9.5 凭据存储
 

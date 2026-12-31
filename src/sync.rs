@@ -204,6 +204,9 @@ pub type ReloadAck = Arc<(Mutex<bool>, Condvar)>;
 pub struct ReloadInfo {
     pub overrides_used: BTreeMap<String, Vec<u8>>,
     pub focus_before: Option<Vec<u8>>,
+    /// App-relative note ids whose files the worker wrote/renamed/deleted on disk this round.
+    /// Notes outside this set kept their old disk bytes, so the UI can keep its newer buffer.
+    pub written_paths: BTreeSet<String>,
     pub ack: ReloadAck,
 }
 
@@ -222,6 +225,7 @@ pub enum SyncEvent {
     Reload {
         overrides_used: BTreeMap<String, Vec<u8>>,
         focus_before: Option<Vec<u8>>,
+        written_paths: BTreeSet<String>,
         ack: ReloadAck,
     },
     Log(String),
@@ -412,8 +416,9 @@ fn apply_registry(
     libs: &mut Vec<crate::store::Library>,
     merged: &AllSpace,
     state: &mut LocalAllSpaceState,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut logs = Vec::new();
+    let mut changed = false;
     let mut dismissed: BTreeSet<String> = state.dismissed.iter().cloned().collect();
     let ids: Vec<String> = merged.spaces.keys().cloned().collect();
     for id in ids {
@@ -432,6 +437,7 @@ fn apply_registry(
                     }
                 }
                 dismissed.insert(id.clone());
+                changed = true;
                 logs.push(format!("已删除远端移除的文档库：{}", lib.name));
             } else {
                 dismissed.insert(id.clone());
@@ -441,9 +447,11 @@ fn apply_registry(
         if let Some(lib) = libs.iter_mut().find(|l| l.space_id == id) {
             if lib.name != m.name {
                 lib.name = m.name.clone();
+                changed = true;
             }
             if lib.hidden != m.hide {
                 lib.hidden = m.hide;
+                changed = true;
             }
         } else {
             let base_dir = crate::data::file_name(&m.name);
@@ -467,12 +475,13 @@ fn apply_registry(
                 space_id: id.clone(),
             });
             dismissed.remove(&id);
+            changed = true;
             logs.push(format!("发现远端文档库：{}", m.name));
         }
     }
     dismissed.retain(|id| merged.spaces.get(id).map(|m| m.deleted).unwrap_or(false));
     state.dismissed = dismissed.into_iter().collect();
-    logs
+    (logs, changed)
 }
 
 /* ── legacy v0.1.x migration ── */
@@ -850,7 +859,12 @@ fn migrate_all_old(
 
 struct RoundReport {
     total: RoundStats,
-    any_changed: bool,
+    /// The worker wrote/renamed/deleted note files on disk this round (remote changes applied).
+    disk_changed: bool,
+    /// A local library was created/renamed/hidden/deleted from the merged registry.
+    registry_changed: bool,
+    /// App-relative note ids touched on disk by the worker.
+    written_paths: BTreeSet<String>,
     combined_overrides: BTreeMap<String, Vec<u8>>,
     combined_focus_before: Option<Vec<u8>>,
     errors: Vec<String>,
@@ -867,7 +881,9 @@ fn run_all_round(
 ) -> RoundReport {
     let mut rep = RoundReport {
         total: RoundStats::default(),
-        any_changed: false,
+        disk_changed: false,
+        registry_changed: false,
+        written_paths: BTreeSet::new(),
         combined_overrides: BTreeMap::new(),
         combined_focus_before: None,
         errors: Vec::new(),
@@ -948,8 +964,9 @@ fn run_all_round_inner(
     rep.spaces = merged.spaces.values().filter(|m| !m.deleted).count();
 
     // Apply the registry to local libraries.
-    let logs = apply_registry(root, &mut libs, &merged, &mut lstate);
+    let (logs, registry_changed) = apply_registry(root, &mut libs, &merged, &mut lstate);
     rep.logs.extend(logs);
+    rep.registry_changed |= registry_changed;
     save_sync_libraries(root, &libs);
 
     // Sync the content of every non-deleted space (hide is irrelevant to syncing).
@@ -974,7 +991,7 @@ fn run_all_round_inner(
         let engine_sync_id = space_engine_sync_id(sid);
         let state_dir = crate::store::app_conf_dir(root).join("sync").join("spaces").join(sid);
         match sync_once_worker(c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
-            Ok((outcome, changed)) => {
+            Ok((outcome, _changed)) => {
                 if let RoundSummary::Synced(st) = &outcome {
                     let content_changed = st.uploaded_blobs + st.downloaded_blobs + st.merged_notes + st.conflicts > 0;
                     rep.total.uploaded_blobs += st.uploaded_blobs;
@@ -985,15 +1002,24 @@ fn run_all_round_inner(
                     if content_changed {
                         touched_ids.push(sid.clone());
                     }
+                    // Only files the engine actually rewrote/renamed/deleted on disk need a UI
+                    // reload; a round that merely uploaded our own edits must not rebuild the
+                    // editor (that would steal focus / interrupt IME composition while typing).
+                    if st.applied_ops > 0 {
+                        rep.disk_changed = true;
+                        for p in &st.applied_paths {
+                            rep.written_paths.insert(format!("{dir_prefix}{p}"));
+                        }
+                    }
                 }
-                if changed {
-                    rep.any_changed = true;
-                    for (k, v) in &lib_overrides {
-                        rep.combined_overrides.insert(format!("{dir_prefix}{k}"), v.clone());
-                    }
-                    if focus_rel.is_some() {
-                        rep.combined_focus_before = focus_before;
-                    }
+                // Always record what the worker saw as "before" for every space: the reload may
+                // be triggered by a different space (or the registry), and the UI needs the
+                // base bytes of any still-dirty buffer to rebase/preserve it.
+                for (k, v) in &lib_overrides {
+                    rep.combined_overrides.insert(format!("{dir_prefix}{k}"), v.clone());
+                }
+                if focus_rel.is_some() {
+                    rep.combined_focus_before = focus_before;
                 }
             }
             Err(e) => {
@@ -1153,12 +1179,13 @@ fn run_worker(
                 for l in &rep.logs {
                     send(SyncEvent::Log(l.clone()));
                 }
-                if rep.any_changed {
+                if rep.disk_changed || rep.registry_changed {
                     let (m, cv) = (Mutex::new(false), Condvar::new());
                     let ack: ReloadAck = Arc::new((m, cv));
                     send(SyncEvent::Reload {
                         overrides_used: rep.combined_overrides,
                         focus_before: rep.combined_focus_before,
+                        written_paths: rep.written_paths,
                         ack: ack.clone(),
                     });
                     let (m, cv) = &*ack;
@@ -1279,8 +1306,8 @@ impl SyncController {
         loop {
             match self.rx.try_recv() {
                 Ok(SyncEvent::Status(s)) => self.status = s,
-                Ok(SyncEvent::Reload { overrides_used, focus_before, ack }) => {
-                    reload = Some(ReloadInfo { overrides_used, focus_before, ack });
+                Ok(SyncEvent::Reload { overrides_used, focus_before, written_paths, ack }) => {
+                    reload = Some(ReloadInfo { overrides_used, focus_before, written_paths, ack });
                 }
                 Ok(SyncEvent::Log(l)) => {
                     self.last_log.push(l);

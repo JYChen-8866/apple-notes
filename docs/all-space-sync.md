@@ -142,7 +142,7 @@ all_space                         # 远端唯一权威目录（加密 all_space.
    - `engine_sync_id = "<base>/spaces/<space_id>"`；
    - `library_root = locate`；`state_dir = .conf/sync/<base>/spaces/<space_id>/`；
    - overrides/focus 从 app 相对 note.id 去掉对应本地 `dir/` 前缀映射进 engine；结果反变换回 app 路径，汇总进 Reload 事件。
-5. 汇总状态：`N 个 space（含隐藏）：上传/下载/合并/冲突…`；新创建/重命名的 space 触发 `Reload` → UI 更新 `self.libraries` + 侧栏 + 笔记列表。
+5. 汇总状态：`N 个 space（含隐藏）：上传/下载/合并/冲突…`；新创建/重命名的 space（`registry_changed`）或本轮 worker 真的写了磁盘（`RoundStats.applied_ops > 0`，含远端改动/合并落盘、删除、改名、journal 恢复）才触发 `Reload`（带 `written_paths`）→ UI 更新 `self.libraries` + 侧栏 + 笔记列表；只上传本机新输入（`applied_ops == 0`）**不触发 Reload**（避免重建编辑器丢焦点/打断输入法）。`reload_from_disk` 对内容未变的打开笔记保留编辑器 entity，必须重建时恢复焦点。
 
 `hide` 的任何变化只影响第 3 步的 UI 字段，**不会跳过第 4 步**。
 

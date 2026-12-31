@@ -37,6 +37,24 @@ pub struct RoundStats {
     pub merged_notes: usize,
     pub conflicts: usize,
     pub skipped: Vec<(String, String)>, // (uuid, reason)
+    /// Number of filesystem operations applied to the library by this round.
+    pub applied_ops: usize,
+    /// Library-relative paths touched by `applied_ops` (Write/Delete path, Rename from+to).
+    pub applied_paths: Vec<String>,
+}
+
+fn record_applied_ops(stats: &mut RoundStats, ops: &[ApplyOp]) {
+    stats.applied_ops = ops.len();
+    stats.applied_paths.clear();
+    for op in ops {
+        match op {
+            ApplyOp::Write { path, .. } | ApplyOp::Delete { path } => stats.applied_paths.push(path.clone()),
+            ApplyOp::Rename { from, to } => {
+                stats.applied_paths.push(from.clone());
+                stats.applied_paths.push(to.clone());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,7 +424,7 @@ impl Engine {
 
         // ── 0. crash recovery: finish an interrupted apply transaction, then a commit intent ──
         let mut dl_dummy = 0usize;
-        self.recover_journal()?;
+        let recovered_paths = self.recover_journal()?.unwrap_or_default();
         if let Some(out) = self.recover_intent(overrides, &mut dl_dummy)? {
             return Ok(out);
         }
@@ -490,7 +508,15 @@ impl Engine {
         }
         let all_unchanged = changes.iter().all(|c| matches!(c, LocalChange::Unchanged { .. }));
         if all_unchanged && remote_unchanged {
-            return Ok(RoundOutcome::Unchanged);
+            if recovered_paths.is_empty() {
+                return Ok(RoundOutcome::Unchanged);
+            }
+            // A crash-interrupted apply was completed during recovery: report the touched paths
+            // so the UI reloads the changed files even though the round itself was a no-op.
+            let mut stats = RoundStats::default();
+            stats.applied_ops = recovered_paths.len();
+            stats.applied_paths = recovered_paths;
+            return Ok(RoundOutcome::Synced(stats));
         }
 
         let mut stats = RoundStats::default();
@@ -875,6 +901,11 @@ impl Engine {
             self.write_bases(&new_manifest, &final_state, overrides, &mut stats.downloaded_blobs)?;
         }
         let ops = self.reconcile_ops(&new_manifest, &self.state, overrides, &mut stats.downloaded_blobs, &skipped_paths)?;
+        record_applied_ops(&mut stats, &ops);
+        if !recovered_paths.is_empty() {
+            stats.applied_ops += recovered_paths.len();
+            stats.applied_paths.extend(recovered_paths);
+        }
         if ops.is_empty() {
             self.store.save_cached_manifest(&new_manifest)?;
             self.store.save_state(&final_state)?;
@@ -1189,17 +1220,17 @@ impl Engine {
         Ok(())
     }
 
-    fn recover_journal(&mut self) -> Result<bool, SyncError> {
+    fn recover_journal(&mut self) -> Result<Option<Vec<String>>, SyncError> {
         let jp = self.journal_path();
         if !jp.exists() {
-            return Ok(false);
+            return Ok(None);
         }
         let j: ApplyJournal = serde_json::from_slice(&std::fs::read(&jp)?)
             .map_err(|e| SyncError::CorruptState(format!("apply journal: {e}")))?;
         self.execute_transaction(j.seq, &j.finals, &j.affected, &j.new_state, &j.cached_manifest)?;
         let _ = std::fs::remove_file(self.intent_path());
         self.state = self.store.load_state()?;
-        Ok(true)
+        Ok(Some(j.affected))
     }
 
     /// Spec §8.7: finish a commit whose PUT outcome is unknown without re-running merge.
@@ -1232,6 +1263,8 @@ impl Engine {
             ns.last_manifest_sha = Some(sha256_hex(&obj.body));
             self.write_bases(&m, &ns, overrides, downloaded)?;
             let ops = self.reconcile_ops(&m, &self.state, overrides, downloaded, &BTreeSet::new())?;
+            let mut stats = RoundStats::default();
+            record_applied_ops(&mut stats, &ops);
             if ops.is_empty() {
                 self.store.save_cached_manifest(&m)?;
                 self.store.save_state(&ns)?;
@@ -1240,7 +1273,7 @@ impl Engine {
             }
             let _ = std::fs::remove_file(&ip);
             self.state = self.store.load_state()?;
-            return Ok(Some(RoundOutcome::Synced(RoundStats::default())));
+            return Ok(Some(RoundOutcome::Synced(stats)));
         }
         if m.seq > intent.manifest.seq {
             // Superseded: first advance our base to our own committed manifest, then let the

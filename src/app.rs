@@ -574,6 +574,34 @@ pub struct NotesApp {
     _poll_task: Option<Task<()>>,
 }
 
+/// Map a byte offset in `old` (old plain text) to the equivalent offset in `new` (new plain
+/// text) after a reload from disk: unchanged prefix/suffix shifts directly, an offset inside
+/// a changed middle lands at the end of the common prefix.
+fn map_plain_offset(old: &str, new: &str, off: usize) -> usize {
+    let off = off.min(old.len());
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let mut p = 0;
+    while p < ob.len() && p < nb.len() && ob[p] == nb[p] {
+        p += 1;
+    }
+    if off <= p {
+        return off.min(new.len());
+    }
+    let mut s = 0;
+    while s < ob.len() - p && s < nb.len() - p && ob[ob.len() - 1 - s] == nb[nb.len() - 1 - s] {
+        s += 1;
+    }
+    while s > 0 && (!old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s)) {
+        s -= 1;
+    }
+    let old_tail = old.len() - s;
+    if off >= old_tail {
+        return new.len() - s + (off - old_tail);
+    }
+    p.min(new.len())
+}
+
 impl NotesApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
@@ -980,37 +1008,60 @@ impl NotesApp {
     /// Handle a finished round: if the user typed while the worker was running, rebase that newer
     /// buffer over the merged disk content (spec §9.4) instead of throwing it away; then reload
     /// the library from disk and release the worker's gate.
+    ///
+    /// The worker only sends a reload when it actually wrote/renamed/deleted files on disk (or a
+    /// library appeared/changed in the registry) — a round that merely uploaded our own edits
+    /// never gets here, so typing does not disturb the editor. For notes the worker did not
+    /// touch, the in-memory buffer is written back to disk before the reload so the latest typing
+    /// survives; for notes it did touch, a 3-way rebase keeps newer keystrokes on top.
     fn apply_sync_reload(&mut self, info: crate::sync::ReloadInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let dirty_id = self
-            .pending_save
-            .clone()
-            .or_else(|| self.notes.iter().find(|n| n.dirty).map(|n| n.id.clone()));
-        let mut rebased = false;
-        if let Some(id) = dirty_id {
-            if let Some(idx) = self.notes.iter().position(|n| n.id == id) {
-                let note = self.notes[idx].clone();
-                let current = crate::store::compose_file(&note.yaml, &note.body).into_bytes();
-                let base = info
-                    .overrides_used
-                    .get(&id)
-                    .cloned()
-                    .or_else(|| if self.editor_note.as_deref() == Some(id.as_str()) { info.focus_before.clone() } else { None });
-                if let Some(base) = base {
-                    if current != base {
-                        let disk_after = std::fs::read(self.store.disk(&id)).ok();
-                        match disk_after {
-                            Some(m) if m != current => {
-                                let res = notes_sync::merge_note(Some(&base), &current, &m);
-                                let _ = notes_sync::state::atomic_write(&self.store.disk(&id), &res.text);
-                                rebased = true;
-                            }
-                            None => {
-                                // Remotely deleted (or renamed): keep the newer local typing as a
-                                // local edit at this path so the next round can resurrect it.
-                                let _ = notes_sync::state::atomic_write(&self.store.disk(&id), &current);
-                                rebased = true;
-                            }
-                            _ => {}
+        let dirty_ids: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|n| n.dirty || self.pending_save.as_deref() == Some(n.id.as_str()))
+            .map(|n| n.id.clone())
+            .collect();
+        let mut need_sync = false;
+        for id in &dirty_ids {
+            let Some(idx) = self.notes.iter().position(|n| &n.id == id) else { continue };
+            let note = self.notes[idx].clone();
+            let current = crate::store::compose_file(&note.yaml, &note.body).into_bytes();
+            let base = info.overrides_used.get(id).cloned().or_else(|| {
+                if self.editor_note.as_deref() == Some(id.as_str()) {
+                    info.focus_before.clone()
+                } else {
+                    None
+                }
+            });
+            let written = info.written_paths.contains(id);
+            if written && base.is_some() {
+                let base = base.unwrap();
+                if current != base {
+                    let disk_after = std::fs::read(self.store.disk(id)).ok();
+                    match disk_after {
+                        Some(m) if m != current => {
+                            let res = notes_sync::merge_note(Some(&base), &current, &m);
+                            let _ = notes_sync::state::atomic_write(&self.store.disk(id), &res.text);
+                            need_sync = true;
+                        }
+                        None => {
+                            // Remotely deleted (or renamed): keep the newer local typing as a
+                            // local edit at this path so the next round can resurrect it.
+                            let _ = notes_sync::state::atomic_write(&self.store.disk(id), &current);
+                            need_sync = true;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // The worker did not write this note's file (or we have no merge base): the
+                // buffer in memory is at least as new as anything on disk, so materialize it
+                // before reloading the library from disk.
+                let disk_now = std::fs::read(self.store.disk(id)).ok();
+                if disk_now.as_deref() != Some(current.as_slice()) && self.store.disk(id).exists() {
+                    if notes_sync::state::atomic_write(&self.store.disk(id), &current).is_ok() {
+                        if base.as_deref() != Some(current.as_slice()) {
+                            need_sync = true;
                         }
                     }
                 }
@@ -1022,8 +1073,8 @@ impl NotesApp {
         self.libraries = self.store.load_libraries();
         self.reload_from_disk(window, cx);
         info.acknowledge();
-        if rebased {
-            // Push the rebased delta on top of the merged base.
+        if need_sync {
+            // Push the preserved/rebased delta on top of the merged base.
             self.sync_now();
         }
     }
@@ -1247,6 +1298,27 @@ impl NotesApp {
     }
 
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What the live editor currently shows (its buffer lives in self.notes), and whether it
+        // owns keyboard focus right now — rebuilding the editor entity drops focus, so remember
+        // it and put it back when a rebuild really is needed.
+        let open_before: Option<(String, Vec<u8>)> = self.editor_note.as_ref().and_then(|id| {
+            self.notes
+                .iter()
+                .find(|n| &n.id == id)
+                .map(|n| (id.clone(), crate::store::compose_file(&n.yaml, &n.body).into_bytes()))
+        });
+        let focus_before = self.editor.as_ref().and_then(|ed| {
+            let f = ed.read(cx).focus().clone();
+            (window.focused(cx).as_ref() == Some(&f)).then_some(f)
+        });
+        // Remember where the caret is in the old document (plain text + byte offset), so an
+        // editor rebuilt from merged disk content keeps typing at the same place instead of
+        // jumping to the start of the note.
+        let open_id_before = self.editor_note.clone();
+        let caret_before: Option<(String, usize)> = self.editor.as_ref().and_then(|ed| {
+            let e = ed.read(cx);
+            e.caret_plain_offset().map(|off| (e.plain_text(), off))
+        });
         self.notes = self.store.scan();
         self.fp = self.store.fingerprint();
         for dir in ["iCloud/备忘录", crate::store::QUICK_DIR] {
@@ -1263,9 +1335,39 @@ impl NotesApp {
             self.selected = self.view_notes().first().map(|n| n.id.clone());
             self.list_scroll.set_offset(point(px(0.), px(0.)));
         }
-        // the open file may be one of those changed: rebuild the editor from disk
+        // If the open note still exists with exactly the content the editor already shows, keep
+        // the live editor entity: rebuilding it would drop focus and abort any IME composition
+        // even though nothing the user is looking at changed.
+        let keep_editor = self.editor.is_some()
+            && self.editor_note.is_some()
+            && self.editor_note == self.selected
+            && open_before.as_ref().is_some_and(|(id, bytes)| {
+                self.editor_note.as_deref() == Some(id.as_str())
+                    && self
+                        .notes
+                        .iter()
+                        .any(|n| &n.id == id && crate::store::compose_file(&n.yaml, &n.body).into_bytes() == *bytes)
+            });
+        if keep_editor {
+            cx.notify();
+            return;
+        }
+        // the open file is one of those changed: rebuild the editor from disk
         self.editor_note = None;
         self.open_editor(window, cx);
+        if open_id_before.is_some() && open_id_before == self.editor_note {
+            if let (Some((old_plain, old_off)), Some(ed)) = (caret_before.as_ref(), self.editor.as_ref()) {
+                let new_plain = ed.read(cx).plain_text();
+                let new_off = map_plain_offset(old_plain, &new_plain, *old_off);
+                ed.update(cx, |ed, _| ed.put_caret_plain_offset(new_off));
+            }
+        }
+        if focus_before.is_some() {
+            if let Some(ed) = &self.editor {
+                let f = ed.read(cx).focus().clone();
+                window.focus(&f, cx);
+            }
+        }
         cx.notify();
     }
 

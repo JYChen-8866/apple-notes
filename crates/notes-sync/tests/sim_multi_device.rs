@@ -204,7 +204,7 @@ fn different_sentences_merge_without_conflict() {
 }
 
 #[test]
-fn same_sentence_conflict_converges_with_history() {
+fn same_sentence_concurrent_edits_both_kept_and_converge() {
     let mut sim = Sim::new(2);
     sim.write(0, "备忘录/a.md", "甲乙丙。".as_bytes());
     sim.sync(0);
@@ -218,15 +218,96 @@ fn same_sentence_conflict_converges_with_history() {
         RoundOutcome::Synced(s) => s,
         _ => panic!("expected synced"),
     };
-    assert_eq!(stats.conflicts, 1);
+    assert_eq!(stats.conflicts, 0, "both edits kept, nothing lost");
     let m1 = sim.read(1, "备忘录/a.md");
-    assert!(m1 == "甲X丙。" || m1 == "甲Y丙。", "got {m1:?}");
+    assert!(m1.contains('X') && m1.contains('Y'), "got {m1:?}");
+    assert!(m1.starts_with('甲') && m1.ends_with("丙。"), "got {m1:?}");
     sim.sync(0);
     assert_eq!(sim.read(0, "备忘录/a.md"), m1);
     let manifest = sim.remote_manifest();
     let entry = manifest.entries.values().next().unwrap();
-    assert_eq!(entry.history.len(), 1, "loser should be kept in history");
+    assert_eq!(entry.history.len(), 0, "nothing lost -> no history entry");
     assert_eq!(sim.list_files(0), sim.list_files(1));
+}
+
+#[test]
+fn concurrent_typing_same_place_both_kept() {
+    // User scenario: device A types "111", device B types "222" in the same note.
+    let mut sim = Sim::new(2);
+    sim.write(0, "备忘录/a.md", "第一段。".as_bytes());
+    sim.sync(0);
+    sim.sync(1);
+
+    sim.write(0, "备忘录/a.md", "第一段。111".as_bytes());
+    sim.write(1, "备忘录/a.md", "第一段。222".as_bytes());
+    sim.sync(0);
+    sim.sync(1);
+    let m1 = sim.read(1, "备忘录/a.md");
+    assert!(m1.contains("111") && m1.contains("222"), "B lost input: {m1:?}");
+    sim.sync(0);
+    assert_eq!(sim.read(0, "备忘录/a.md"), m1, "A must converge to the same text");
+    sim.sync(1);
+    assert_eq!(sim.read(1, "备忘录/a.md"), m1);
+
+    // Both type the very first characters of an empty body.
+    sim.write(0, "备忘录/空.md", "".as_bytes());
+    sim.sync(0);
+    sim.sync(1);
+    sim.write(0, "备忘录/空.md", "aaa".as_bytes());
+    sim.write(1, "备忘录/空.md", "bbb".as_bytes());
+    sim.sync(1);
+    sim.sync(0);
+    let m = sim.read(0, "备忘录/空.md");
+    assert!(m.contains("aaa") && m.contains("bbb"), "empty-body typing lost input: {m:?}");
+    sim.sync(1);
+    assert_eq!(sim.read(1, "备忘录/空.md"), m);
+}
+
+/// Protocol-level stress: 3 devices type concurrently in one note, sync in random order, and
+/// must converge exactly, never losing any typed marker.
+#[test]
+fn concurrent_typing_three_devices_converge_without_loss() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    for seed in 0..12u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut sim = Sim::new(3);
+        let base = String::from("第一段。");
+        sim.write(0, "备忘录/聊.md", base.as_bytes());
+        sim.sync(0);
+        sim.sync(1);
+        sim.sync(2);
+        let mut expected = vec!["第一段。".to_string()];
+        for round in 0..4 {
+            // Each device types a unique marker at the end of the note before anyone syncs
+            // (simultaneous appends — the classic "both typed at the cursor" case).
+            for d in 0..3 {
+                let marker = format!("[{d}{round}]");
+                let mut cur = sim.read(d, "备忘录/聊.md");
+                cur.push_str(&marker);
+                sim.write(d, "备忘录/聊.md", cur.as_bytes());
+                expected.push(marker);
+            }
+            // Random sync order with interleaved repeats.
+            let order = [rng.gen_range(0..3usize), rng.gen_range(0..3usize), rng.gen_range(0..3usize), 0, 1, 2];
+            for d in order {
+                let _ = sim.sync_with(d, false).expect("sync during typing stress");
+            }
+        }
+        for _ in 0..3 {
+            for d in 0..3 {
+                let _ = sim.sync_with(d, false).unwrap_or_else(|e| panic!("seed {seed} final sync d{d}: {e}"));
+            }
+        }
+        let c0 = sim.read(0, "备忘录/聊.md");
+        for d in 1..3 {
+            assert_eq!(sim.read(d, "备忘录/聊.md"), c0, "seed {seed}: device {d} diverged");
+        }
+        for m in &expected {
+            assert!(c0.contains(m.as_str()), "seed {seed}: lost {m} in {c0:?}");
+        }
+        let _ = base;
+    }
 }
 
 #[test]
@@ -627,4 +708,61 @@ fn oversized_file_is_skipped_per_uuid_others_still_sync() {
     // Remove the oversized file: next round reaches Unchanged and does not loop on it.
     std::fs::remove_file(sim.devices[0].root.join("assets/big.bin")).unwrap();
     assert!(matches!(sim.sync(0), RoundOutcome::Unchanged));
+}
+
+/// The UI only reloads the library from disk when the engine actually rewrote files: a round
+/// that merely uploads our own local edit must report zero applied ops (otherwise the editor
+/// would be rebuilt and lose focus while typing).
+#[test]
+fn upload_only_round_reports_no_applied_ops() {
+    let mut sim = Sim::new(2);
+    sim.write(0, "备忘录/打字.md", "第一句。".as_bytes());
+    let stats = match sim.sync(0) {
+        RoundOutcome::Synced(s) => s,
+        _ => panic!("expected synced"),
+    };
+    assert!(stats.uploaded_blobs >= 1);
+    assert_eq!(stats.applied_ops, 0, "own upload must not touch disk: {:?}", stats.applied_paths);
+    assert!(stats.applied_paths.is_empty());
+
+    // A second device downloading that note DOES apply it to disk and names the path.
+    let stats = match sim.sync(1) {
+        RoundOutcome::Synced(s) => s,
+        _ => panic!("expected synced"),
+    };
+    assert!(stats.applied_ops >= 1);
+    assert!(stats.applied_paths.iter().any(|p| p == "备忘录/打字.md"), "paths: {:?}", stats.applied_paths);
+    assert_eq!(sim.read(1, "备忘录/打字.md"), "第一句。");
+
+    // Editing the note locally again (same path) is still upload-only on that device.
+    sim.write(1, "备忘录/打字.md", "第一句。第二句。".as_bytes());
+    let stats = match sim.sync(1) {
+        RoundOutcome::Synced(s) => s,
+        _ => panic!("expected synced"),
+    };
+    assert!(stats.uploaded_blobs >= 1);
+    assert_eq!(stats.applied_ops, 0, "own edit must not touch disk: {:?}", stats.applied_paths);
+}
+
+/// A remote rename+edit applied locally lists both the old and new path, so the UI knows the
+/// open note was rewritten/renamed by the worker.
+#[test]
+fn remote_rename_reports_paths() {
+    let mut sim = Sim::new(2);
+    sim.write(0, "备忘录/旧名.md", "正文。".as_bytes());
+    sim.sync(0);
+    sim.sync(1);
+
+    sim.rename_app(0, "备忘录/旧名.md", "备忘录/新名.md");
+    sim.write(0, "备忘录/新名.md", "正文改。".as_bytes());
+    sim.sync(0);
+    let stats = match sim.sync(1) {
+        RoundOutcome::Synced(s) => s,
+        _ => panic!("expected synced"),
+    };
+    assert!(stats.applied_ops >= 2, "rename should apply as delete+write or rename: {stats:?}");
+    assert!(stats.applied_paths.iter().any(|p| p == "备忘录/新名.md"), "paths: {:?}", stats.applied_paths);
+    assert!(stats.applied_paths.iter().any(|p| p == "备忘录/旧名.md"), "paths: {:?}", stats.applied_paths);
+    assert!(!sim.exists(1, "备忘录/旧名.md"));
+    assert_eq!(sim.read(1, "备忘录/新名.md"), "正文改。");
 }
