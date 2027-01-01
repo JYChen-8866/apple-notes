@@ -316,6 +316,25 @@ mod tests {
         assert_eq!(s, "hello world there");
         assert_eq!(mn("hello", "hello world", &s).text, a.text);
         assert_eq!(mn("hello", "hello there", &s).text, a.text);
+
+        // One side appends inline, the other starts a new line at the same point: the inline
+        // text stays on the base line and the new-line text follows on the next line, whichever
+        // side is local (previously hash order could put "\n222" first and push "111" onto the
+        // next line as "222111").
+        let a = mn("第一段。", "第一段。111", "第一段。\n222");
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        assert_eq!(s, "第一段。111\n222");
+        assert_eq!(mn("第一段。", "第一段。\n222", "第一段。111").text, a.text);
+        assert_eq!(mn("第一段。", "第一段。111", &s).text, a.text);
+        assert_eq!(mn("第一段。", "第一段。\n222", &s).text, a.text);
+        // Both starting new lines: both paragraphs kept, hash order decides.
+        let a = mn("第一段。", "第一段。\n111", "第一段。\n222");
+        let s = String::from_utf8(a.text.clone()).unwrap();
+        assert!(s.starts_with("第一段。\n"), "got {s:?}");
+        assert!(s.contains("111") && s.contains("222"), "got {s:?}");
+        assert_eq!(mn("第一段。", "第一段。\n222", "第一段。\n111").text, a.text);
+        assert_eq!(mn("第一段。", "第一段。\n111", &s).text, a.text);
+        assert_eq!(mn("第一段。", "第一段。\n222", &s).text, a.text);
     }
 
     #[test]

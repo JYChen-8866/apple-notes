@@ -235,7 +235,15 @@ fn resolve_hunk(base: &str, local: &str, remote: &str, allow_union: bool) -> (St
         match picked {
             Some(p) => p,
             None => {
-                if sha256_hex(lm.as_bytes()) <= sha256_hex(rm.as_bytes()) {
+                // Keep line structure coherent: if one side starts a new line (its insert begins
+                // with "\n") and the other stays inline at this point, the inline text belongs to
+                // the current line and comes first; otherwise hash order would drop the newline
+                // in the middle and push the inline text onto the following line.
+                let l_nl = lm.starts_with('\n');
+                let r_nl = rm.starts_with('\n');
+                if l_nl != r_nl {
+                    if r_nl { format!("{lm}{rm}") } else { format!("{rm}{lm}") }
+                } else if sha256_hex(lm.as_bytes()) <= sha256_hex(rm.as_bytes()) {
                     format!("{lm}{rm}")
                 } else {
                     format!("{rm}{lm}")

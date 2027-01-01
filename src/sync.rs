@@ -277,6 +277,35 @@ fn unlock_vault(remote: &dyn Remote, c: &SyncConfig) -> Result<(VaultHeader, Vau
     }
 }
 
+/// Cached vault key for the worker: Argon2id (KEK derivation) is expensive, so it runs once per
+/// config/passphrase instead of once per space per round. Cleared on any round error (remote
+/// vault wiped/recreated) or when the config changes (cache key mismatch).
+#[derive(Clone)]
+struct VaultCache {
+    key: String,
+    hdr: VaultHeader,
+    vk: VaultKey,
+}
+
+fn vault_cache_key(c: &SyncConfig) -> String {
+    let n = c.normalized();
+    notes_sync::crypto::sha256_hex(
+        format!("{}\n{}\n{}\n{}\n{}\n{}", n.endpoint, n.region, n.bucket, n.prefix, n.passphrase, n.recovery_code).as_bytes(),
+    )
+}
+
+fn cached_unlock(remote: &dyn Remote, c: &SyncConfig, cache: &mut Option<VaultCache>) -> Result<(VaultHeader, VaultKey), SyncError> {
+    let key = vault_cache_key(c);
+    if let Some(v) = cache.as_ref() {
+        if v.key == key {
+            return Ok((v.hdr.clone(), v.vk.clone()));
+        }
+    }
+    let (hdr, vk) = unlock_vault(remote, c)?;
+    *cache = Some(VaultCache { key, hdr: hdr.clone(), vk: vk.clone() });
+    Ok((hdr, vk))
+}
+
 /* ── local all_space state + libraries ── */
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -878,6 +907,7 @@ fn run_all_round(
     overrides: &BTreeMap<String, Vec<u8>>,
     focus: Option<&str>,
     allow_reset: bool,
+    vault_cache: &mut Option<VaultCache>,
 ) -> RoundReport {
     let mut rep = RoundReport {
         total: RoundStats::default(),
@@ -890,7 +920,7 @@ fn run_all_round(
         logs: Vec::new(),
         spaces: 0,
     };
-    if let Err(e) = run_all_round_inner(root, c, overrides, focus, allow_reset, &mut rep) {
+    if let Err(e) = run_all_round_inner(root, c, overrides, focus, allow_reset, vault_cache, &mut rep) {
         rep.errors.push(e.to_string());
     }
     rep
@@ -902,10 +932,11 @@ fn run_all_round_inner(
     overrides: &BTreeMap<String, Vec<u8>>,
     focus: Option<&str>,
     allow_reset: bool,
+    vault_cache: &mut Option<VaultCache>,
     rep: &mut RoundReport,
 ) -> Result<(), SyncError> {
     let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| SyncError::Config(e.to_string()))?);
-    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
+    let (hdr, vk) = cached_unlock(remote.as_ref(), c, vault_cache)?;
     let key = ALLSPACE_KEY.to_string();
     let mut lstate = load_allspace_state(root);
     let mut libs = load_sync_libraries(root);
@@ -990,7 +1021,7 @@ fn run_all_round_inner(
         let focus_before = focus_rel.as_ref().and_then(|p| std::fs::read(lib_root.join(p)).ok());
         let engine_sync_id = space_engine_sync_id(sid);
         let state_dir = crate::store::app_conf_dir(root).join("sync").join("spaces").join(sid);
-        match sync_once_worker(c, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
+        match sync_once_worker(c, &hdr, &vk, &lib_root, &engine_sync_id, &state_dir, &lib_overrides, allow_reset) {
             Ok((outcome, _changed)) => {
                 if let RoundSummary::Synced(st) = &outcome {
                     let content_changed = st.uploaded_blobs + st.downloaded_blobs + st.merged_notes + st.conflicts > 0;
@@ -1064,6 +1095,8 @@ enum RoundSummary {
 
 fn sync_once_worker(
     c: &SyncConfig,
+    hdr: &VaultHeader,
+    vk: &VaultKey,
     library_root: &Path,
     engine_sync_id: &str,
     state_dir: &Path,
@@ -1071,13 +1104,12 @@ fn sync_once_worker(
     allow_reset: bool,
 ) -> Result<(RoundSummary, bool), SyncError> {
     let remote: Arc<dyn Remote> = Arc::new(S3Remote::new(c.s3()).map_err(|e| SyncError::Config(e.to_string()))?);
-    let (hdr, vk) = unlock_vault(remote.as_ref(), c)?;
     let mut engine = Engine::open(
         library_root.to_path_buf(),
         state_dir.to_path_buf(),
         hdr.vault_id.clone(),
         engine_sync_id.to_string(),
-        vk,
+        vk.clone(),
         remote,
     )?;
     match engine.sync_round(overrides, allow_reset)? {
@@ -1102,8 +1134,12 @@ fn run_worker(
     let send = |ev: SyncEvent| {
         let _ = tx.send(ev);
     };
+    let mut vault_cache: Option<VaultCache> = None;
     loop {
-        let cmd = match rx.recv_timeout(Duration::from_secs(20)) {
+        // Idle pull: remote changes from other devices arrive within this interval even when
+        // this app is not being edited (the vault key is cached, so a poll is just a few
+        // conditional GETs).
+        let cmd = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(c) => c,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => SyncCmd::Wake { overrides: BTreeMap::new(), focus: None },
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1160,6 +1196,9 @@ fn run_worker(
             }
             SyncCmd::ResetRemote | SyncCmd::Wake { .. } => {
                 let allow_reset = matches!(cmd, SyncCmd::ResetRemote);
+                if allow_reset {
+                    vault_cache = None;
+                }
                 let (overrides, focus) = match cmd {
                     SyncCmd::Wake { overrides, focus } => (overrides, focus),
                     _ => (BTreeMap::new(), None),
@@ -1175,7 +1214,10 @@ fn run_worker(
                 }
                 busy.store(true, Ordering::SeqCst);
                 send(SyncEvent::Status(SyncStatus::Syncing));
-                let rep = run_all_round(&root, &c, &overrides, focus.as_deref(), allow_reset);
+                let rep = run_all_round(&root, &c, &overrides, focus.as_deref(), allow_reset, &mut vault_cache);
+                if !rep.errors.is_empty() {
+                    vault_cache = None;
+                }
                 for l in &rep.logs {
                     send(SyncEvent::Log(l.clone()));
                 }

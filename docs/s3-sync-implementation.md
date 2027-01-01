@@ -681,7 +681,7 @@ pub fn merge_note(...) // 对 [fm tokens][body tokens] 分两段各跑 merge_tok
           - `lm` 为空 → 取 `rm`（删除让位于修改）；`rm` 为空 → 取 `lm`；
           - `lm == bm`（本侧没改中间）→ 取 `rm`；`rm == bm` → 取 `lm`；
           - 包含关系：若一方是另一方的前/后缀扩展，多出的部分若恰是 `bm` 的前/后缀（即该侧保留了另一侧改掉的 base 片段）→ 取**不带 extra** 的一侧；否则（多出的是另一侧已合并进来的新输入）→ 取**较长**的一侧；
-          - 否则两边都保留：`if sha256_hex(lm) <= sha256_hex(rm) { lm + rm } else { rm + lm }`。
+          - 否则两边都保留：若一侧以 `\n` 开头（在新的一行输入）而另一侧不是（行内续写），**行内的在前、换行的在后**（保持行结构连贯，避免哈希顺序把 `\n` 插到中间、把先打的字挤到下一行）；其余情况 `if sha256_hex(lm) <= sha256_hex(rm) { lm + rm } else { rm + lm }`。
           以上均 `conflicts += 0`、不记 lost（两边输入都在正文里，不进 history）。
    - `out += 结果`；结构 LWW 才 `conflicts += 1` 并记 `lost_*`。
    - **消费**：属于本 hunk 的所有 edit（`start < he` 的，以及被并入的零宽 edit）**全部消费**并推进 `li`/`ri`；`i = he`（零宽 hunk 时 `he == hs == p`，`i` 不变，但游标已前进，循环继续处理 p 处后续 edit）。
@@ -1197,7 +1197,8 @@ fn apply_remote_ops(&mut self, library_id: &str, data: ApplyRequestData,
 - `RoundStats` 记录 `applied_ops` / `applied_paths`（本轮真正写到磁盘的笔记路径，含 rename 的 from+to；journal 恢复的路径也计入）。worker 只在 `applied_ops > 0 || registry_changed` 时发 `SyncEvent::Reload{overrides_used, focus_before, written_paths, ack}` —— **只上传自己刚打的字（`applied_ops == 0`）绝不触发 Reload**，否则重建编辑器会打断输入/丢焦点/打断输入法组合（v0.3.0 的「打字时焦点突然消失」根因）。
 - UI `apply_sync_reload`：对本轮被 worker 写过的脏笔记做 `merge_note(base=overrides_used[id] 或 focus_before, current, 盘上合并结果)` rebase；对**没被 worker 写过**的脏笔记保留内存 buffer，写回磁盘后再 reload（不丢同步期间新输入、也不触发多余重传）。
 - `reload_from_disk`：若当前打开的笔记在磁盘上的内容与编辑器已显示内容逐字节相同（`compose_file(yaml, body)` 比较），**保留现有编辑器 entity**（不重建 → 不丢焦点、不打断输入法组合）；必须重建时先记下 `window.focused(cx)` 是否指向编辑器，重建后 `window.focus(&新 focus, cx)` 恢复焦点。
-- 合并语义：§7.4 的散文并集规则（两设备同位置并发输入两边都保留；front matter/代码/表格仍 LWW+history）。
+- 合并语义：§7.4 的散文并集规则（两设备同位置并发输入两边都保留；front matter/代码/表格仍 LWW+history；行内插入排在新行插入之前）。
+- worker 缓存解锁后的 `(VaultHeader, VaultKey)`（按 endpoint/region/bucket/prefix/口令哈希作 key，配置变化或本轮出错即失效），Argon2id 每配置只算一次而非每个 space 每轮一次；空闲轮询间隔 5s（远端改动无需等本机编辑即可在数秒内拉到）。
 
 ### 9.5 凭据存储
 
