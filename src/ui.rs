@@ -1841,6 +1841,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .occlude()
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new_folder_dialog(window, cx)))
             .child(icon_svg(icons::NEW_FOLDER, 20., 20.));
     let toggle_btn = 
@@ -1858,6 +1859,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .occlude()
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.toggle_sidebar(cx)))
             .child(icon_svg(icons::TOGGLE, 19., 19.));
 
@@ -2261,6 +2263,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .occlude()
             .hover(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.open_trash(cx)))
             .child(icon_svg_t(icons::TRASH, 18., 18., c(0x000000))),
@@ -2280,6 +2283,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .occlude()
             .hover(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.open_settings(SettingsPage::Appearance, cx)))
             .child(icon_svg_t(icons::SET_GEAR, 19., 19., c(0x000000))),
