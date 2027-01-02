@@ -483,6 +483,8 @@ pub struct NotesApp {
     pub editor_note: Option<String>,
     _editor_sub: Option<Subscription>,
     pub list_scroll: ScrollHandle,
+    /// The sidebar's vertical scroll (libraries, folders, smart folders, tags).
+    pub sidebar_scroll: ScrollHandle,
     /// Settings (设置) view: open or not, the page in front, its scroll, and 快捷键's filter field.
     pub settings_open: bool,
     pub settings_page: SettingsPage,
@@ -888,6 +890,7 @@ impl NotesApp {
             editor_note: None,
             _editor_sub: None,
             list_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
             settings_open: false,
             settings_page: SettingsPage::Appearance,
             settings_scroll: ScrollHandle::new(),

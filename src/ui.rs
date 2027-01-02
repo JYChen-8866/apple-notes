@@ -1824,8 +1824,9 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         .bg(c(SIDEBAR_BG))
         .overflow_hidden();
 
-    // Top-right circular buttons: 新建文件夹 / 显示边栏.
-    s = s.child(
+    // Top-right circular buttons: 新建文件夹 / 显示边栏 (added after the scroll column so they
+    // stay on top of the rows).
+    let new_folder_btn = 
         div()
             .id("new-folder")
             .absolute()
@@ -1841,9 +1842,8 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .justify_center()
             .cursor_pointer()
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new_folder_dialog(window, cx)))
-            .child(icon_svg(icons::NEW_FOLDER, 20., 20.)),
-    );
-    s = s.child(
+            .child(icon_svg(icons::NEW_FOLDER, 20., 20.));
+    let toggle_btn = 
         div()
             .id("toggle-sidebar")
             .absolute()
@@ -1859,8 +1859,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .justify_center()
             .cursor_pointer()
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.toggle_sidebar(cx)))
-            .child(icon_svg(icons::TOGGLE, 19., 19.)),
-    );
+            .child(icon_svg(icons::TOGGLE, 19., 19.));
 
     // Everything below the top buttons lives in a scrollable column (many libraries/folders
     // can overflow the window height).
@@ -2238,8 +2237,10 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .w(px(214.))
             .h_full()
             .overflow_y_scroll()
+            .track_scroll(&this.sidebar_scroll)
             .child(content),
     );
+    s = s.child(new_folder_btn).child(toggle_btn);
 
 // Bottom round glass buttons at both ends of the sidebar, the style of the two beside the
     // traffic lights (38px, side_btn_bg, #A6A6A8 hairline): 回收站 at the left end, 设置 at the
