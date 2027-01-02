@@ -1862,6 +1862,10 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             .child(icon_svg(icons::TOGGLE, 19., 19.)),
     );
 
+    // Everything below the top buttons lives in a scrollable column (many libraries/folders
+    // can overflow the window height).
+    let mut content = div().relative().w_full();
+
     // The sidebar is one vertical flow: 快速备忘录, then each 文档库 (libraries: iCloud with its
     // 全部 / 备忘录 / smart folders / user folders, and every non-iCloud library — QQ and the
     // user's own — as a heading plus its 备忘录 row), then 标签. Hidden smart folders and hidden
@@ -2025,7 +2029,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
                         .child(count.to_string()),
                 ),
         );
-        s = s.child(row);
+        content = content.child(row);
     }
     for (i, e) in this.extra_folders.iter().enumerate() {
         let Some(top) = extra_tops.get(i).copied().flatten() else { continue };
@@ -2036,7 +2040,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         } else {
             icon_svg_t(icons::FOLDER, 18., 15., c(0xF0A31C)).into_any_element()
         };
-        s = s.child(
+        content = content.child(
             div()
                 .id(("xrow", i))
                 .absolute()
@@ -2097,7 +2101,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
 
     // Section headers: each library's (right-click opens its menu), then 标签.
     for (label, top, idx) in section_headers {
-        s = s.child(
+        content = content.child(
             div()
                 .id(("libhdr", idx))
                 .absolute()
@@ -2121,7 +2125,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
                 .child(div().ui(11.5, 600.0).text_color(c(SIDE_HDR)).mt(px(2.5)).child(label)),
         );
     }
-    s = s.child(
+    content = content.child(
         div()
             .absolute()
             .left(px(15.5))
@@ -2134,7 +2138,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
     // With tags chosen, 标签 gains the amber 「所有已选 ⇕」 match-mode control (all / any).
     if this.tag.count() > 0 {
         let mode_label = if this.tag.any { "任一已选" } else { "所有已选" };
-        s = s.child(
+        content = content.child(
             div()
                 .id("tag-mode-btn")
                 .absolute()
@@ -2163,11 +2167,13 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         }
     }
     let (mut px_x, mut px_y) = (16.0_f32, tag_hdr + 27.5);
+    let mut content_bottom = tag_hdr + 40.0_f32;
     for (label, key, width) in pills {
         if px_x + width > 203.0 {
             px_x = 16.0;
             px_y += 34.0;
         }
+        content_bottom = content_bottom.max(px_y + 26.0);
         let left = px_x;
         px_x += width + 7.0;
         // amber fill = selected (include), white with amber outline + strikethrough = excluded
@@ -2207,7 +2213,7 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             PillState::Normal => 500.0,
             _ => 600.0,
         };
-        s = s.child(
+        content = content.child(
             pill.child(
                 div()
                     .ui(13.0, weight)
@@ -2219,7 +2225,23 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
         );
     }
 
-    // Bottom round glass buttons at both ends of the sidebar, the style of the two beside the
+    // The scrollable column: absolute rows need an explicit height; bottom padding lets the
+    // last tag row clear the floating 回收站 / 设置 buttons.
+    let content_h = content_bottom + 72.0;
+    content = content.h(px(content_h));
+    s = s.child(
+        div()
+            .id("sidebar-scroll")
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w(px(214.))
+            .h_full()
+            .overflow_y_scroll()
+            .child(content),
+    );
+
+// Bottom round glass buttons at both ends of the sidebar, the style of the two beside the
     // traffic lights (38px, side_btn_bg, #A6A6A8 hairline): 回收站 at the left end, 设置 at the
     // right end.
     s = s.child(
