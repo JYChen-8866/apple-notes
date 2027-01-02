@@ -5106,6 +5106,36 @@ fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                 }
                 items.push(col.into_any_element());
             }
+            UiItem::Thinking(text) => {
+                let preview: String = text.chars().rev().take(400).collect::<String>().chars().rev().collect();
+                items.push(
+                    div()
+                        .w_full()
+                        .px(px(2.))
+                        .ui(11.5, 400.0)
+                        .line_height(px(17.0))
+                        .text_color(c(0x8E8E93))
+                        .child(preview)
+                        .into_any_element(),
+                );
+            }
+            UiItem::Notice(msg) => {
+                items.push(
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .bg(c(0xF2F2F4))
+                        .border_1()
+                        .border_color(c(0xE2E2E4))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .ui(12.0, 400.0)
+                        .line_height(px(17.0))
+                        .text_color(c(0x6E6E73))
+                        .child(msg.clone())
+                        .into_any_element(),
+                );
+            }
             UiItem::Error(msg) => {
                 items.push(
                     div()
@@ -5250,6 +5280,7 @@ fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
             AiStatus::Thinking => Some("正在思考…"),
             AiStatus::Streaming => Some("正在生成…"),
             AiStatus::WaitingApproval => Some("等待你确认写入操作"),
+            AiStatus::Paused => Some("已暂停（点击「继续」恢复）"),
             AiStatus::Cancelled => Some("已停止"),
             _ => None,
         };
@@ -5289,6 +5320,42 @@ fn ai_panel(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) ->
                 ),
             ),
     );
+    if sess.status == AiStatus::Paused {
+        footer = footer.child(
+            div()
+                .id("ai-continue")
+                .flex_none()
+                .h(px(34.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(c(0xFAAB1F))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.ai_continue(cx)))
+                .child(div().ui(13.0, 600.0).text_color(rgb(0xffffff)).child("继续")),
+        );
+    }
+    if sess.status == AiStatus::Error && this.ai_retryable {
+        footer = footer.child(
+            div()
+                .id("ai-retry")
+                .flex_none()
+                .h(px(34.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(c(0xE7E7E7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(0xDDDDDD)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.ai_retry(cx)))
+                .child(div().ui(13.0, 500.0).text_color(c(INK)).child("重试")),
+        );
+    }
     if running {
         footer = footer.child(
             div()
@@ -5409,10 +5476,17 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
     let provider = match this.ai_cfg.provider_kind() {
         crate::ai::ProviderKind::Anthropic => 0,
         crate::ai::ProviderKind::OpenAi => 1,
+        crate::ai::ProviderKind::OpenAiResponses => 2,
     };
     let enabled = this.ai_cfg.enabled;
-    let steps = this.ai_cfg.max_steps;
-    let step_idx = if steps <= 4 { 0 } else if steps <= 8 { 1 } else { 2 };
+    let max_calls = this.ai_cfg.max_tool_calls;
+    let calls_idx = if max_calls <= 10 { 0 } else if max_calls <= 25 { 1 } else { 2 };
+    let mode = this.ai_cfg.mode_enum();
+    let mode_idx = match mode {
+        crate::ai::policy::Mode::Ask => 0,
+        crate::ai::policy::Mode::Review => 1,
+        crate::ai::policy::Mode::Full => 2,
+    };
     let base_focused = input_focused(&this.ai_base_input, window, cx);
     let model_focused = input_focused(&this.ai_model_input, window, cx);
     let key_focused = input_focused(&this.ai_key_input, window, cx);
@@ -5429,13 +5503,13 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
         ),
         set_row(
             "模型服务",
-            Some("Anthropic Messages API，或任意 OpenAI 兼容的 chat/completions（本地模型、网关）。".to_string()),
+            Some("Anthropic Messages、OpenAI 兼容 chat/completions，或 OpenAI Responses（/responses）。".to_string()),
             set_segmented(
                 "ai-provider",
-                &["Anthropic", "OpenAI 兼容"],
+                &["Anthropic", "OpenAI 兼容", "Responses"],
                 provider,
                 |this, i, cx| {
-                    this.ai_cfg.provider = if i == 0 { "anthropic".into() } else { "openai".into() };
+                    this.ai_cfg.provider = ["anthropic", "openai", "openai-responses"][i.min(2)].into();
                     this.ai_cfg.save(&this.store.root);
                     cx.notify();
                 },
@@ -5454,18 +5528,33 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
         ),
         set_row(
             "API Key",
-            Some("保存在本机应用目录的 ai.json；也可用环境变量 APPLE_NOTES_AI_API_KEY 覆盖（不会写入文件）。".to_string()),
+            Some("保存在本机应用目录的 ai.json（请勿分享该文件）；也可用环境变量 APPLE_NOTES_AI_API_KEY 覆盖（不会写入文件）。".to_string()),
             ai_secret_field("ai-key", &this.ai_key_input, key_focused, 240.),
         ),
         set_row(
-            "最大步数",
-            Some("每轮用户请求最多调用模型的次数（工具调用会消耗一步）。".to_string()),
+            "权限模式",
+            Some("询问：读写笔记外都先问你「应用/拒绝」；自动审核：写入先交审查模型判断（不允许或不确定再问你）；完全允许：写入直接执行（仍记录审计日志，可 ⌘Z 撤销当前笔记）。".to_string()),
             set_segmented(
-                "ai-steps",
-                &["4", "8", "12"],
-                step_idx,
+                "ai-mode",
+                &["询问", "自动审核", "完全允许"],
+                mode_idx,
                 |this, i, cx| {
-                    this.ai_cfg.max_steps = [4u32, 8, 12][i];
+                    this.ai_cfg.mode = ["ask", "review", "full"][i.min(2)].into();
+                    this.ai_cfg.save(&this.store.root);
+                    cx.notify();
+                },
+                cx,
+            ),
+        ),
+        set_row(
+            "单轮工具上限",
+            Some("一轮里最多执行多少次工具调用，达到上限会暂停并可点「继续」（0 表示不限）。".to_string()),
+            set_segmented(
+                "ai-tool-calls",
+                &["10", "25", "50"],
+                calls_idx,
+                |this, i, cx| {
+                    this.ai_cfg.max_tool_calls = [10, 25, 50][i.min(2)];
                     this.ai_cfg.save(&this.store.root);
                     cx.notify();
                 },
@@ -5484,7 +5573,7 @@ fn set_page_ai(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>)
             None,
             vec![set_row(
                 "工作方式",
-                Some("AI 助手会用工具读取当前笔记与选区、搜索/列出/读取整个笔记库，写操作（替换选区、插入、改写整篇、新建笔记）都会先在对话里显示预览并等待你点「应用」。修改当前笔记可一步 ⌘Z 撤销。".to_string()),
+                Some("AI 助手用工具读取当前笔记与选区、搜索/列出/读取整个笔记库；写操作（替换选区、插入、改写整篇、新建笔记）按权限模式先显示 diff 预览并等你点「应用」或交审查模型判断；每次工具调用的分类、风险与裁决记入 .conf/ai-audit/ 审计日志（默认保留 90 天）。修改当前笔记可一步 ⌘Z 撤销。".to_string()),
                 div(),
             )],
         ))

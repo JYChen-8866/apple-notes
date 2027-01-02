@@ -45,6 +45,8 @@ serde_json = "1"
 chrono.workspace = true
 leaf-editor = { path = "crates/leaf-editor" }
 notes-sync = { path = "crates/notes-sync" }
+regex = "1"
+base64 = "0.22"
 keyring = "4"
 uuid = { version = "1", features = ["v7"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
