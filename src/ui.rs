@@ -1914,6 +1914,14 @@ fn sidebar(this: &NotesApp, window: &mut Window, cx: &mut Context<NotesApp>) -> 
             }
         }
         y = ry;
+    } else {
+        // iCloud 文档库被移出/删除时，它的智能文件夹（只是保存的查询）仍然显示在侧边栏。
+        for (i, e) in this.extra_folders.iter().enumerate() {
+            if e.is_smart() {
+                extra_tops[i] = Some(y);
+                y += 32.0;
+            }
+        }
     }
     for (i, lib) in this.libraries.iter().enumerate() {
         if lib.is_icloud() || lib.hidden {
